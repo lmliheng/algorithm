@@ -1,5 +1,7 @@
 /**
  * @最小堆
+ * 一种数组模拟完全二叉树的数据结构，父节点小于等于子节点，通过上浮和下沉满足堆的性质
+ * Math.floor((i-1)/2)是其父节点 2*i+1是子左节点 2*i+2是子右节点
  * 堆顶是最小元素
  */
 
@@ -7,65 +9,61 @@ class minHeap {
     constructor() {
         this.heap = []
     }
-    // 入堆
+    // 元素入堆并重排
     push(val) {
         this.heap.push(val)
-        this._bubbleUp(this.heap[this.heap.length - 1])
+        this.up(this.heap.length - 1)
     }
-    // 出堆
+    // 堆顶元素出堆，返回堆顶值
     pop() {
-        if (this.heap.length === 0) return null
-        const top = this.heap[0]
-        const last = this.heap.pop()
-        if (this.heap.length > 0) {
-            this.heap[0] = last
-            this._sinkDown(0)
-        }
-        return top
+        this.swap(0, this.heap.length - 1)
+        let peak = this.heap.pop()
+        this.down(0)
+        return peak
     }
     // 堆的大小
     size() {
-
+        return this.heap.length
+    }
+    // peak查看堆顶元素 不弹出
+    peak() {
+        if (this.heap.length === 0) {
+            return null
+        }
+        return this.heap[0]
     }
 
-    // 辅助函数
-    _bubbleUp(index) {
-        while (index > 0) {
-            const parent = Math.floor((index - 1) / 2)
-            // 按和的大小比较
-            if (this.heap[index][0] + this.heap[index][1] <
-                this.heap[parent][0] + this.heap[parent][1]) {
-                [this.heap[index], this.heap[parent]] = [this.heap[parent], this.heap[index]]
-                index = parent
-            } else break
+    // 上浮和下沉
+    up(index) {
+        // Math.floor(2 * index - 1) 可以写成(index-1)>>1
+        while (index > 0 && this.heap[(index - 1) >> 1] > this.heap[index]) {
+            // 父节点和上浮节点交换 swap
+            this.swap(index, (index - 1) >> 1)
+            index = (index - 1) >> 1
         }
     }
-
-    _sinkDown(index) {
-        const length = this.heap.length
-        while (true) {
-            let smallest = index
-            const left = 2 * index + 1
-            const right = 2 * index + 2
-
-            if (left < length &&
-                this.heap[left][0] + this.heap[left][1] <
-                this.heap[smallest][0] + this.heap[smallest][1]) {
-                smallest = left
+    down(index) {
+        while (index * 2 + 1 < this.heap.length) {
+            let left = index * 2 + 1 // 左子节点
+            let right = index * 2 + 2 // 右子节点
+            let min = left
+            if (right < this.heap.length && this.heap[right] < this.heap[left]) {
+                min = right
             }
-
-            if (right < length &&
-                this.heap[right][0] + this.heap[right][1] <
-                this.heap[smallest][0] + this.heap[smallest][1]) {
-                smallest = right
+            if (this.heap[index] > this.heap[min]) {
+                this.swap(index, min)
+                index = min
+            } else {
+                break
             }
-
-            if (smallest !== index) {
-                [this.heap[index], this.heap[smallest]] = [this.heap[smallest], this.heap[index]]
-                index = smallest
-            } else break
         }
     }
+    // a,b都是索引
+    swap(a, b) {
+        [this.heap[a], this.heap[b]] = [this.heap[b], this.heap[a]]
+    }
+
+
 }
 
 export { minHeap }
