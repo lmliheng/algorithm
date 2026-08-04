@@ -12,6 +12,6 @@ export function messageCreate(message, role = 'user') {
  */
 export function messageAdd(messageArray, message, role) {
     messageArray.push({ "role": `${role}`, "content": `${message}` })
-    console.log(messageArray)
+  //  console.log(messageArray)
     return messageArray
 }
