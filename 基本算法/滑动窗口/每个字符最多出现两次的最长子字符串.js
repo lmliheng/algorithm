@@ -1,6 +1,6 @@
 /**
  * @每个字符最多出现两次的最长子字符串
- * 是最多K个重复元素的最长子数组的子题
+ * 母题：2958最多K个重复元素的最长子数组
  */
 
 export function maximumLengthSubstring(s) {
