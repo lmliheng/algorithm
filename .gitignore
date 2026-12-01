@@ -26,3 +26,9 @@ __pycache__/
 
 # JupyterLab LSP 的虚拟文档缓存
 .virtual_documents/
+
+# makemore 训练轨迹（一次训练一个 csv，量较大；汇总记录 runs.jsonl 与 RUNS.md 仍入库）
+python/base/makemore/runs/
+
+# 训练产物/权重：能重训生成，二进制进 git 历史去不掉
+*.pt
