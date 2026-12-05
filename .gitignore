@@ -34,4 +34,4 @@ python/base/makemore/runs/
 *.pt
 
 # 本地训练工具：内含面板口令，不入库
-python/base/makemore/train_util.py
+train_util.py
