@@ -32,3 +32,6 @@ python/base/makemore/runs/
 
 # 训练产物/权重：能重训生成，二进制进 git 历史去不掉
 *.pt
+
+# 本地训练工具：内含面板口令，不入库
+python/base/makemore/train_util.py
