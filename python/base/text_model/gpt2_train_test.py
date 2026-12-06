@@ -4,6 +4,8 @@ from torch.nn import functional as F
 import math
 import tiktoken
 import time
+
+
 class CausalSelfAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -12,6 +14,7 @@ class CausalSelfAttention(nn.Module):
         self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd)
         # output projection
         self.c_proj = nn.Linear(config.n_embd, config.n_embd)
+        self.c_proj.scale_flag=True # 标记
         # regularization
         self.n_head = config.n_head
         self.n_embd = config.n_embd
@@ -164,6 +167,30 @@ def get_lr(it):
     assert 0 <= decay_ratio <= 1
     coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
     return min_lr + coeff * (max_lr - min_lr)
+# 权重衰减- 混合版 AdamW
+def configure_optimizers(self, weight_decay, learning_rate, device):
+    # start with all of the candidate parameters (that require grad)
+    param_dict = {pn: p for pn, p in self.named_parameters()}
+    param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
+    # create optim groups. Any parameters that is 2D will be weight decayed, otherwise no.
+    # i.e. all weight tensors in matmuls + embeddings decay, all biases and layernorms don't.
+    decay_params = [p for n, p in param_dict.items() if p.dim() >= 2]
+    nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
+    optim_groups = [
+        {'params': decay_params, 'weight_decay': weight_decay},
+        {'params': nodecay_params, 'weight_decay': 0.0}
+    ]
+    num_decay_params = sum(p.numel() for p in decay_params)
+    num_nodecay_params = sum(p.numel() for p in nodecay_params)
+    print(f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters")
+    print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters")
+    # Create AdamW optimizer and use the fused version if it is available
+    fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
+    use_fused = fused_available and 'cuda' in device
+    print(f"using fused AdamW: {use_fused}")
+    optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
+    return optimizer
+
 
 start=time.perf_counter()
 model=GPT(GPTconfig())
@@ -174,34 +201,69 @@ model.to(device)
 
 
 # 调优
-B,T=4,32
-# torch.set_float32_matmul_precision("high")
+# B,T=4,32
+# # torch.set_float32_matmul_precision("high")
+# model.train()
+# # optim=torch.optim.AdamW(model.parameters(),lr=max_lr,betas=(0.9,0.95))
+# optim = model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
+# dataloader=dataloader_lite(B,T)
+# for i in range(max_steps):
+#     s=time.time()
+#     lr = get_lr(i)
+#     for param_group in optim.param_groups:
+#         param_group['lr'] = lr
+#     x,y=dataloader.next_batch()
+#     x=x.to(device)
+#     y=y.to(device)
+#     optim.zero_grad()
+#     with torch.autocast(device_type=device, dtype=torch.bfloat16): # forward use bf16
+#         logits, loss = model(x, y)
+#     loss.backward()
+#     norm=torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # 梯度范数裁剪，求所有参数的梯度的范数，超过
+#     optim.step()
+#     # if i%10==0:
+      # if device="cuda":
+      #       torch.cuda.synchronize() # wait for the GPU to finish work
+#     e=time.time()
+#     print(f"{i:>5d}轮 | loss: {loss.item():>7.4f} |  lr: {lr:.2e} | norm: {norm:>7.4f} | time: {(e-s)*1000:>7.2f}ms")
+# print("over")
+
+
+# 大批量训练
+total_batch_size = 524288 # 2**19, ~0.5M, 梯度累计
+B = 16 # micro batch size
+T = 1024 # sequence length
+assert total_batch_size % (B * T) == 0, "make sure total batch size is divisible by B * T"
+grad_accum_steps = total_batch_size // (B * T)
 model.train()
-optim=torch.optim.AdamW(model.parameters(),lr=max_lr,betas=(0.9,0.95))
+optim = model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
 dataloader=dataloader_lite(B,T)
 for i in range(max_steps):
     s=time.time()
+    optim.zero_grad()
+    loss_add=0
+    for _ in range(grad_accum_steps):
+        x,y=dataloader.next_batch()
+        x,y=x.to(device),y.to(device)
+        with torch.autocast(device_type=device, dtype=torch.bfloat16): # forward use bf16
+            logits, loss = model(x, y)
+        loss/=grad_accum_steps
+        loss_add+=loss.detach() # 从计算图中摘除
+        loss.backward()
     lr = get_lr(i)
     for param_group in optim.param_groups:
         param_group['lr'] = lr
-    x,y=dataloader.next_batch()
-    x=x.to(device)
-    y=y.to(device)
-    optim.zero_grad()
-    with torch.autocast(device_type=device, dtype=torch.bfloat16): # forward use bf16
-        logits, loss = model(x, y)
-    loss.backward()
     norm=torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # 梯度范数裁剪，求所有参数的梯度的范数，超过
     optim.step()
     # if i%10==0:
-    torch.cuda.synchronize() # wait for the GPU to finish work
+    if device=="cuda":
+        torch.cuda.synchronize() # wait for the GPU to finish work
     e=time.time()
-    print(f"{i:>5d}轮 | loss: {loss.item():>7.4f} |  lr: {lr:.2e} | norm: {norm:>7.4f} | time: {(e-s)*1000:>7.2f}ms")
+    print(f"{i:>5d}轮 | loss: {loss.item():>7.4f} |  lr: {lr:.2e}| loss_add: {loss_add:.2e}| norm: {norm:>7.4f} | time: {(e-s)*1000:>7.2f}ms")
 print("over")
 
 
-# 正式大规模训练
-
+# 正式训练
 
 try:
     from train_util import notify
