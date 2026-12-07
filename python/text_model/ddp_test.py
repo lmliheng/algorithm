@@ -58,6 +58,14 @@ print("Bye")
 
 if ddp:
     destroy_process_group()
-    
+
+# 测试notify
+from train_util import notify
+if master_process:
+    try:
+        notify(f"分布式训练：主进程记录检查点测试")
+    except Exception as e:
+        print("通知/上传失败:", e)
+        
 import sys
 sys.exit(0)

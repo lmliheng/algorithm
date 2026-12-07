@@ -4,34 +4,9 @@ from torch.nn import functional as F
 import math
 import tiktoken
 import time
-from torch.distributed import init_process_group, destroy_process_group
+import inspect
 
-# DDP 多卡训练
-ddp = int(os.environ.get('RANK', -1)) != -1  # torchrun 启动时会自动注入 RANK, LOCAL_RANK, WORLD_SIZE
-
-if ddp:
-    assert torch.cuda.is_available(), "DDP requires CUDA"
-    init_process_group(backend='nccl')
-    ddp_rank = int(os.environ['RANK'])
-    ddp_local_rank = int(os.environ['LOCAL_RANK'])
-    ddp_world_size = int(os.environ['WORLD_SIZE'])
-    device = f'cuda:{ddp_local_rank}'
-    torch.cuda.set_device(device)
-    master_process = (ddp_rank == 0)  # 只有 rank 0 负责日志和保存
-else:
-    # 普通单进程模式（回退到单卡/CPU/MPS）
-    ddp_rank = 0
-    ddp_local_rank = 0
-    ddp_world_size = 1
-    master_process = True
-    # 检测硬件
-    if torch.cuda.is_available():
-        device = "cuda"
-    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        device = "mps"
-    else:
-        device = "cpu"
-
+start=time.time()
 class CausalSelfAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -176,9 +151,7 @@ class dataloader_lite:
             self.current_position=0
         return x,y
 
-
-
-# 学习率调度 
+# 先预热再衰减，前 10% 步数线性升到峰值，再沿余弦曲线下降。Warmup 让梯度统计先稳定，避免训练初期爆炸
 max_lr = 6e-4          # 峰值学习率（GPT-2 级别常用 3e-4 ~ 6e-4）
 min_lr = 6e-5          # 最小学习率（通常 = max_lr / 10）
 warmup_steps = 10      # 预热步数（正式训练建议 100~2000，调试用小值）
@@ -220,14 +193,49 @@ def configure_optimizers(self, weight_decay, learning_rate, device):
     return optimizer
 
 
-# 大批量训练
-total_batch_size = 524288 # 2**19, ~0.5M, 梯度累计
+start=time.perf_counter()
+model=GPT(GPTconfig())
+device="cuda" if torch.cuda.is_available() else "cpu"
+print("use device:",device)
+# model.eval()
+model.to(device)
+
+
+# 调优
+# B,T=4,32
+# # torch.set_float32_matmul_precision("high")
+# model.train()
+# # optim=torch.optim.AdamW(model.parameters(),lr=max_lr,betas=(0.9,0.95))
+# optim = model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
+# dataloader=dataloader_lite(B,T)
+# for i in range(max_steps):
+#     s=time.time()
+#     lr = get_lr(i)
+#     for param_group in optim.param_groups:
+#         param_group['lr'] = lr
+#     x,y=dataloader.next_batch()
+#     x=x.to(device)
+#     y=y.to(device)
+#     optim.zero_grad()
+#     with torch.autocast(device_type=device, dtype=torch.bfloat16): # forward use bf16
+#         logits, loss = model(x, y)
+#     loss.backward()
+#     norm=torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # 梯度范数裁剪，求所有参数的梯度的范数，超过
+#     optim.step()
+#     # if i%10==0:
+      # if device="cuda":
+      #       torch.cuda.synchronize() # wait for the GPU to finish work
+#     e=time.time()
+#     print(f"{i:>5d}轮 | loss: {loss.item():>7.4f} |  lr: {lr:.2e} | norm: {norm:>7.4f} | time: {(e-s)*1000:>7.2f}ms")
+# print("over")
+
+total_batch_size = 524288 # 2**19, ~0.5M, 梯度累计，增加batch_size
 B = 16 # micro batch size
 T = 1024 # sequence length
 assert total_batch_size % (B * T) == 0, "make sure total batch size is divisible by B * T"
-grad_accum_steps = total_batch_size // (B * T)
+grad_accum_steps = total_batch_size // (B * T) # 32
 model.train()
-optim = model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
+optim = configure_optimizers(model,weight_decay=0.1, learning_rate=6e-4, device=device)
 dataloader=dataloader_lite(B,T)
 for i in range(max_steps):
     s=time.time()
@@ -250,14 +258,11 @@ for i in range(max_steps):
     if device=="cuda":
         torch.cuda.synchronize() # wait for the GPU to finish work
     e=time.time()
-    print(f"{i:>5d}轮 | loss: {loss.item():>7.4f} |  lr: {lr:.2e}| loss_add: {loss_add:.2e}| norm: {norm:>7.4f}")
+    print(f"{i:>5d}轮 | loss: {loss.item():>7.4f} |  lr: {lr:.2e}| loss_add: {loss_add:.2e}| norm: {norm:>7.4f} | time: {(e-s)*1000:>7.2f}ms | token/s : {B*T*grad_accum_steps/(e-s):>7.2f}")
 print("over")
-
-# 正式训练
 
 try:
     from train_util import notify
-    notify(f"124M模型-{max_steps}轮训练完成,总耗时{(time.perf_counter()-start):.1f}s")
-    # upload_file(CKPT)
+    notify(f"124M模型-{max_steps}轮单卡训练测试,耗时{(time.time()-start):.1f}s")
 except Exception as e:
     print("通知/上传失败:", e)

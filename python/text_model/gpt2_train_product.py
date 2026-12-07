@@ -1,9 +1,45 @@
+# 124M , 10B tokens => 7440m 
+# 4张 Navida L40S 48G => 7.44 × 10¹⁸ / (363 × 10¹²) / 3600 / 4 
+# 4张 4090 24G =>
+
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
 import math
 import tiktoken
 import time
+import torch.distributed as dist
+from torch.distributed import init_process_group, destroy_process_group
+from torch.nn.parallel import DistributedDataParallel as DDP
+import os
+import inspect
+import numpy as np
+
+start=time.time()
+# DDP 多卡训练： torchrun --standalone --nproc_per_node=4 train.py
+ddp = int(os.environ.get('RANK', -1)) != -1  # torchrun 启动时会自动注入 RANK, LOCAL_RANK, WORLD_SIZE
+if ddp:
+    assert torch.cuda.is_available(), "DDP requires CUDA"
+    init_process_group(backend='nccl')
+    ddp_rank = int(os.environ['RANK'])
+    ddp_local_rank = int(os.environ['LOCAL_RANK'])
+    ddp_world_size = int(os.environ['WORLD_SIZE'])
+    device = f'cuda:{ddp_local_rank}'
+    torch.cuda.set_device(device)
+    master_process = (ddp_rank == 0)  # 只有 rank 0 负责日志和保存
+else:
+    # 普通单进程模式（回退到单卡/CPU/MPS）
+    ddp_rank = 0
+    ddp_local_rank = 0
+    ddp_world_size = 1
+    master_process = True
+    device='cpu'
+    # 检测硬件
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available(): # apple backend
+        device = "mps"
+    print(f"use device:{device}")
 
 
 class CausalSelfAttention(nn.Module):
@@ -130,31 +166,50 @@ class GPT(nn.Module):
         # return logits,loss
     # def from_pretrained(self):
 
+def load_tokens(filename):
+    npt=np.load(filename)
+    ptt=torch.tensor(npt,dtype=torch.long)
+    return ptt
+    
 class dataloader_lite:
-    def __init__(self,B,T):
+    def __init__(self,B,T,process_rank,num_processes,split):
         self.B=B
         self.T=T
-        with open("data/input.txt") as f:
-            text=f.read()
-        tokenizer=tiktoken.get_encoding("gpt2")
-        tokens=tokenizer.encode(text)
-        self.tokens=torch.tensor(tokens,dtype=torch.long)
-        self.current_position=0
+        self.process_rank=process_rank
+        self.num_processes=num_processes
+        assert split in {"train","val"}
+        
+        data_root="edu_fineweb10B"
+        shards=os.listdir(data_root)
+        shards=[s for s in shards if split in s]
+        shards=sorted(shards)
+        shards=[os.path.join(data_root,s) for s in shards]
+        self.shards=shards
+        assert len(shards)>0,f'{split}不存在分片'
+        if master_process:
+            print(f"{split}中有{len(shards)}个shards ")
+            
+        self.current_shard=0
+        self.tokens=load_tokens(self.shards[self.current_shard])
+        self.current_position=self.B*self.T*self.process_rank
     def next_batch(self):
         B,T=self.B,self.T
         buf=self.tokens[self.current_position:self.current_position+B*T+1]
         x=buf[:-1].view(B,T)
         y=buf[1:].view(B,T)
-        self.current_position+=B*T+1
-        if self.current_position+B*T+1>len(self.tokens):
-            self.current_position=0
+        self.current_position+=B*T*self.num_processes
+        if self.current_position+B*T*self.num_processes+1>len(self.tokens):
+            self.current_shard=(self.current_shard+1)%len(self.shards)
+            self.tokens=load_tokens(self.shards[self.current_shard])
+            self.current_position=B*T*self.process_rank
         return x,y
 
 # 学习率调度 
 max_lr = 6e-4          # 峰值学习率（GPT-2 级别常用 3e-4 ~ 6e-4）
-min_lr = 6e-5          # 最小学习率（通常 = max_lr / 10）
-warmup_steps = 10      # 预热步数（正式训练建议 100~2000，调试用小值）
-max_steps = 50     # 总训练步数
+min_lr = max_lr/10      # 最小学习率（通常 = max_lr / 10）
+max_steps = 19073     # 总训练步数
+warmup_steps = 700      # 预热步数
+
 def get_lr(it):
     # 1) warmup 阶段：线性从 0 升到 max_lr
     if it < warmup_steps:
@@ -167,6 +222,7 @@ def get_lr(it):
     assert 0 <= decay_ratio <= 1
     coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
     return min_lr + coeff * (max_lr - min_lr)
+    
 # 权重衰减- 混合版 AdamW
 def configure_optimizers(self, weight_decay, learning_rate, device):
     # start with all of the candidate parameters (that require grad)
@@ -182,92 +238,78 @@ def configure_optimizers(self, weight_decay, learning_rate, device):
     ]
     num_decay_params = sum(p.numel() for p in decay_params)
     num_nodecay_params = sum(p.numel() for p in nodecay_params)
-    print(f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters")
-    print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters")
+    if master_process:
+        print(f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters")
+        print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters")
     # Create AdamW optimizer and use the fused version if it is available
     fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
     use_fused = fused_available and 'cuda' in device
-    print(f"using fused AdamW: {use_fused}")
+    if master_process:
+        print(f"using fused AdamW: {use_fused}")
     optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
     return optimizer
 
-
-start=time.perf_counter()
-model=GPT(GPTconfig())
-device="cuda" if torch.cuda.is_available() else "cpu"
-print("use device:",device)
-# model.eval()
-model.to(device)
-
-
-# 调优
-# B,T=4,32
-# # torch.set_float32_matmul_precision("high")
-# model.train()
-# # optim=torch.optim.AdamW(model.parameters(),lr=max_lr,betas=(0.9,0.95))
-# optim = model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
-# dataloader=dataloader_lite(B,T)
-# for i in range(max_steps):
-#     s=time.time()
-#     lr = get_lr(i)
-#     for param_group in optim.param_groups:
-#         param_group['lr'] = lr
-#     x,y=dataloader.next_batch()
-#     x=x.to(device)
-#     y=y.to(device)
-#     optim.zero_grad()
-#     with torch.autocast(device_type=device, dtype=torch.bfloat16): # forward use bf16
-#         logits, loss = model(x, y)
-#     loss.backward()
-#     norm=torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # 梯度范数裁剪，求所有参数的梯度的范数，超过
-#     optim.step()
-#     # if i%10==0:
-      # if device="cuda":
-      #       torch.cuda.synchronize() # wait for the GPU to finish work
-#     e=time.time()
-#     print(f"{i:>5d}轮 | loss: {loss.item():>7.4f} |  lr: {lr:.2e} | norm: {norm:>7.4f} | time: {(e-s)*1000:>7.2f}ms")
-# print("over")
-
-
+    
 # 大批量训练
+torch.manual_seed(1337)
+torch.set_float32_matmul_precision('high')
+
 total_batch_size = 524288 # 2**19, ~0.5M, 梯度累计
 B = 16 # micro batch size
 T = 1024 # sequence length
-assert total_batch_size % (B * T) == 0, "make sure total batch size is divisible by B * T"
-grad_accum_steps = total_batch_size // (B * T)
+assert total_batch_size % (B * T * ddp_world_size) == 0, "make sure total batch size is divisible by B * T * 进程数"
+grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
+if master_process:
+    print(f"总批次是: {total_batch_size}")
+    print(f"计算得到的梯度累计步数: {grad_accum_steps}")
+
+dataloader=dataloader_lite(B,T,process_rank=ddp_rank,num_processes=ddp_world_size,split="train")
+model=GPT(GPTconfig())
+model.to(device)
+model=torch.compile(model) 
+
+if ddp:
+    model=DDP(model,device_ids=[ddp_local_rank])
+optim = configure_optimizers(model,weight_decay=0.1, learning_rate=6e-4, device=device)
+
 model.train()
-optim = model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device=device)
-dataloader=dataloader_lite(B,T)
 for i in range(max_steps):
     s=time.time()
     optim.zero_grad()
     loss_add=0
-    for _ in range(grad_accum_steps):
+    for microstep in range(grad_accum_steps):
         x,y=dataloader.next_batch()
         x,y=x.to(device),y.to(device)
         with torch.autocast(device_type=device, dtype=torch.bfloat16): # forward use bf16
             logits, loss = model(x, y)
         loss/=grad_accum_steps
         loss_add+=loss.detach() # 从计算图中摘除
+        # 多个进程批次都结束的时候才同步loss并求取平均值
+        if ddp:  
+            model.require_backward_grad_sync=(microstep==grad_accum_steps-1)
         loss.backward()
+    if ddp:
+        dist.all_reduce(loss_add,op=dist.ReduceOp.AVG)
     lr = get_lr(i)
     for param_group in optim.param_groups:
         param_group['lr'] = lr
     norm=torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # 梯度范数裁剪，求所有参数的梯度的范数，超过
     optim.step()
     # if i%10==0:
-    if device=="cuda":
+    if device.startswith("cuda"):
         torch.cuda.synchronize() # wait for the GPU to finish work
     e=time.time()
-    print(f"{i:>5d}轮 | loss: {loss.item():>7.4f} |  lr: {lr:.2e}| loss_add: {loss_add:.2e}| norm: {norm:>7.4f} | time: {(e-s)*1000:>7.2f}ms")
-print("over")
+    if master_process:
+        print(f"{i:>5d}轮 | lr: {lr:.2e}| loss: {loss_add.item():>7.3f}| norm: {norm:>7.4f} | time: {(e-s)*1000:>7.2f}ms | token/s : {B*T*grad_accum_steps*ddp_world_size/(e-s):>7.2f}")
 
+if ddp:
+    destroy_process_group()
+    
+from train_util import notify
+if master_process:
+    try:
+        notify(f"124M模型-{max_steps}轮分布式训练测试,耗时{(time.time()-start):.1f}s")
+    except Exception as e:
+        print("通知/上传失败:", e)
 
-# 正式训练
-
-try:
-    from train_util import notify
-    notify(f"124M模型-{max_steps}轮训练完成,总耗时{(time.perf_counter()-start):.1f}s")
-    # upload_file(CKPT)
-except Exception as e:
-    print("通知/上传失败:", e)
+# eval
