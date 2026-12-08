@@ -275,8 +275,12 @@ for i in range(max_steps):
     if master_process:
         print(f"{i:>5d}轮 | lr: {lr:.2e}| loss: {loss_add.item():>7.3f}| norm: {norm:>7.4f} | time: {(e-s)*1000:>7.2f}ms | token/s : {B*T*grad_accum_steps*ddp_world_size/(e-s):>7.2f}")
 
+
+ 
+    
 if ddp:
     destroy_process_group()
+
 
 from train_util import notify
 if master_process:

@@ -35,3 +35,8 @@ python/base/makemore/runs/
 
 # 本地训练工具：内含面板口令，不入库
 train_util.py
+
+# 阅读用外部仓库，不纳入本站点仓库
+/mini_qwen
+# 权重文件：safetensors 与 .pt 同理，二进制进 git 历史去不掉
+*.safetensors

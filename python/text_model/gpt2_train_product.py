@@ -1,6 +1,8 @@
 # 124M , 10B tokens => 7440m 
 # 4张 Navida L40S 48G => 7.44 × 10¹⁸ / (363 × 10¹²) / 3600 / 4 
-# 4张 4090 24G =>
+# 4张 4090 24G => 7.44 × 10¹⁸ / (165 × 10¹² × 4) / 3600= 3.13h
+# 4张 5090 32G => 7.44 × 10¹⁸ / (209 × 4 × 10¹²) / 3600= 2.47h
+# 续训
 
 import torch
 import torch.nn as nn
@@ -14,9 +16,11 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 import os
 import inspect
 import numpy as np
+import sys
 
+# pip install tiktoken safetensors
 start=time.time()
-# DDP 多卡训练： torchrun --standalone --nproc_per_node=4 train.py
+# DDP 多卡训练： torchrun --standalone --nproc_per_node=4 gpt2_train_product.py
 ddp = int(os.environ.get('RANK', -1)) != -1  # torchrun 启动时会自动注入 RANK, LOCAL_RANK, WORLD_SIZE
 if ddp:
     assert torch.cuda.is_available(), "DDP requires CUDA"
@@ -41,8 +45,18 @@ else:
         device = "mps"
     print(f"use device:{device}")
 
+# log file
+# class Log:
+#     def __init__():
+#         self.log_path=os.path.join(os.getcwd(),'train_log')
+#         self.current_record=0
+#         os.makedirs(self.log_path,exist_ok=True)
+        
+#     def record(self):
+# sys.exit()
 
 class CausalSelfAttention(nn.Module):
+    # flash attention
     def __init__(self, config):
         super().__init__()
         assert config.n_embd % config.n_head == 0
@@ -106,7 +120,8 @@ class Block(nn.Module):
 class GPTconfig:
     def __init__(self):
         self.block_size=1024
-        self.vocab_size=50257
+        # 50257
+        self.vocab_size=50304
         self.n_layers=12
         self.n_head=12
         self.n_embd=768
@@ -204,6 +219,23 @@ class dataloader_lite:
             self.current_position=B*T*self.process_rank
         return x,y
 
+# 续训用：把数据位置直接推进 n_tokens 个 token，跳过已经训练过的数据
+def fast_forward(loader, n_tokens):
+    remaining = int(n_tokens)
+    if remaining <= 0:
+        return
+    while remaining > 0:
+        shard_len = len(loader.tokens)
+        avail = shard_len - loader.current_position
+        if remaining <= avail:
+            loader.current_position += remaining
+            break
+        remaining -= avail
+        loader.current_shard = (loader.current_shard + 1) % len(loader.shards)
+        loader.tokens = load_tokens(loader.shards[loader.current_shard])
+        loader.current_position = loader.B * loader.T * loader.process_rank
+
+
 # 学习率调度 
 max_lr = 6e-4          # 峰值学习率（GPT-2 级别常用 3e-4 ~ 6e-4）
 min_lr = max_lr/10      # 最小学习率（通常 = max_lr / 10）
@@ -224,9 +256,9 @@ def get_lr(it):
     return min_lr + coeff * (max_lr - min_lr)
     
 # 权重衰减- 混合版 AdamW
-def configure_optimizers(self, weight_decay, learning_rate, device):
+def configure_optimizers(model, weight_decay, learning_rate, device):
     # start with all of the candidate parameters (that require grad)
-    param_dict = {pn: p for pn, p in self.named_parameters()}
+    param_dict = {pn: p for pn, p in model.named_parameters()}
     param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
     # create optim groups. Any parameters that is 2D will be weight decayed, otherwise no.
     # i.e. all weight tensors in matmuls + embeddings decay, all biases and layernorms don't.
@@ -249,13 +281,30 @@ def configure_optimizers(self, weight_decay, learning_rate, device):
     optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
     return optimizer
 
+
+@torch.no_grad()
+def estimate_loss(model, val_loader, device, ddp, grad_accum_steps, eval_iters=20):
+    model.eval()
+    losses = torch.zeros(eval_iters, device=device)
+    for k in range(eval_iters):
+        x, y = val_loader.next_batch()
+        x, y = x.to(device), y.to(device)
+        with torch.autocast(device_type=device, dtype=torch.bfloat16):
+            _, loss = model(x, y)
+        losses[k] = loss.detach()
+    # DDP: 多卡平均 val_loss
+    val_loss = losses.mean()
+    if ddp:
+        dist.all_reduce(val_loss, op=dist.ReduceOp.AVG)
+    model.train()
+    return val_loss.item()
     
 # 大批量训练
 torch.manual_seed(1337)
 torch.set_float32_matmul_precision('high')
 
 total_batch_size = 524288 # 2**19, ~0.5M, 梯度累计
-B = 16 # micro batch size
+B = 16 # micro batch size 5090设置B=16以上会显存不足
 T = 1024 # sequence length
 assert total_batch_size % (B * T * ddp_world_size) == 0, "make sure total batch size is divisible by B * T * 进程数"
 grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
@@ -263,7 +312,8 @@ if master_process:
     print(f"总批次是: {total_batch_size}")
     print(f"计算得到的梯度累计步数: {grad_accum_steps}")
 
-dataloader=dataloader_lite(B,T,process_rank=ddp_rank,num_processes=ddp_world_size,split="train")
+train_loader=dataloader_lite(B,T,process_rank=ddp_rank,num_processes=ddp_world_size,split="train")
+val_loader=dataloader_lite(B,T,process_rank=ddp_rank,num_processes=ddp_world_size,split="val")
 model=GPT(GPTconfig())
 model.to(device)
 model=torch.compile(model) 
@@ -272,13 +322,38 @@ if ddp:
     model=DDP(model,device_ids=[ddp_local_rank])
 optim = configure_optimizers(model,weight_decay=0.1, learning_rate=6e-4, device=device)
 
+# ---------------- 续训：从 ckpt.pt 恢复模型 / 优化器 / 步数 ----------------
+resume_path = os.environ.get("RESUME_CKPT", "ckpt.pt")
+start_step = 0
+if os.path.exists(resume_path):
+    ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+    raw = model.module if ddp else model
+    raw = getattr(raw, "_orig_mod", raw)          # 剥掉 torch.compile
+    missing, unexpected = raw.load_state_dict(ckpt["model"], strict=False)
+    optim.load_state_dict(ckpt["optimizer"])
+    start_step = int(ckpt["step"]) + 1
+    if master_process:
+        print(f"续训：{resume_path} step={ckpt['step']} loss={ckpt['loss']:.4f} "
+              f"lr={optim.param_groups[0]['lr']:.3e} -> 从第 {start_step} 步开始")
+        print(f"      missing={list(missing)[:4]} unexpected={list(unexpected)[:4]}")
+    ckpt = None
+    # 数据接着走：前 start_step 步共看过 start_step * total_batch_size 个 token
+    fast_forward(train_loader, start_step * total_batch_size)
+    if master_process:
+        print(f"数据位置：shard {train_loader.current_shard}/{len(train_loader.shards)} "
+              f"offset {train_loader.current_position}")
+else:
+    if master_process:
+        print(f"没找到 {resume_path}，从头训练")
+# -------------------------------------------------------------------------
+
 model.train()
-for i in range(max_steps):
+for i in range(start_step, max_steps):
     s=time.time()
     optim.zero_grad()
     loss_add=0
     for microstep in range(grad_accum_steps):
-        x,y=dataloader.next_batch()
+        x,y=train_loader.next_batch()
         x,y=x.to(device),y.to(device)
         with torch.autocast(device_type=device, dtype=torch.bfloat16): # forward use bf16
             logits, loss = model(x, y)
@@ -299,15 +374,49 @@ for i in range(max_steps):
     if device.startswith("cuda"):
         torch.cuda.synchronize() # wait for the GPU to finish work
     e=time.time()
+    
+    if i % 100 == 0:                                   # 所有 rank 都要进
+        val_loss = estimate_loss(model, val_loader, device, ddp, grad_accum_steps)
+        if master_process:                             # 只有 rank0 打印
+            print(f"step {i:>5d} | val_loss: {val_loss:.4f} | perplexity: {math.exp(val_loss):.2f}")
+            
     if master_process:
         print(f"{i:>5d}轮 | lr: {lr:.2e}| loss: {loss_add.item():>7.3f}| norm: {norm:>7.4f} | time: {(e-s)*1000:>7.2f}ms | token/s : {B*T*grad_accum_steps*ddp_world_size/(e-s):>7.2f}")
+    # 续训
+    if master_process and i % 1000 == 0:
+        raw = model.module if ddp else model
+        raw = getattr(raw, "_orig_mod", raw)          # 同样要剥掉 compile
+        tmp = "ckpt.pt.tmp"
+        torch.save({'step': i, 'model': raw.state_dict(),
+                    'optimizer': optim.state_dict(), 'loss': loss_add.item()}, tmp)
+        os.replace(tmp, "ckpt.pt")             
+
+
+
+# 保存检查点
+if master_process:
+# if master_process:
+#     # 权重用 safetensors
+#     state_dict = model.module.state_dict() if ddp else model.state_dict()
+#     save_file(state_dict, f"ckpt_step_{i}.safetensors")
+    try:
+        from safetensors.torch import save_file      # 放到这里，机器没装也不影响训练
+        raw = model.module if ddp else model          # 剥 DDP
+        raw = getattr(raw, "_orig_mod", raw)          # 再剥 torch.compile
+        sd = {k: v.detach().cpu().contiguous() for k, v in raw.state_dict().items()
+              if k != "lm_head.weight"}               # 绑定的那份只存一次
+        save_file(sd, "gpt2_124m.safetensors")
+        print(f"权重已保存: gpt2_124m.safetensors（step {i}）")
+    except Exception as e:
+        print("safetensors 保存失败:", e)
 
 if ddp:
     destroy_process_group()
     
-from train_util import notify
+
 if master_process:
     try:
+        from train_util import notify
         notify(f"124M模型-{max_steps}轮分布式训练测试,耗时{(time.time()-start):.1f}s")
     except Exception as e:
         print("通知/上传失败:", e)

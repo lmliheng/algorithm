@@ -3,8 +3,8 @@
 nvidia-smi
 
 Navida L40S -48G
-5090-32G 要求 PyTorch ≥ 2.7.0 且必须是 CUDA 12.8 及以上的 wheel。
-4090-24G 任何torch wheel 都能跑。
+5090-32G 要求 torch 2.7.0  CUDA 12.8 wheel以上
+4090-24G 任何torch wheel 都能跑
 
 ### 算力估计
 (1) Dense decoder-only计算： 6*parameters*tokens , MFU算40%
@@ -14,6 +14,9 @@ A100-80G,理想单卡训练天数：4.2e21/3.12e14/(3600*24)=155d
 2. 124M+10Btokens,6 × 10¹⁰ × 124 × 10⁶= 7.44 × 10¹⁸
 4*4090(24G),耗时：7.44 × 10¹⁸ / (165 × 10¹² × 4) / 3600= 3.13h
 
+### 集群训练
+DDP,模型一旦超过单卡能装下的规模，一卡一进程 的DDP就失效
+Deepspeed
 
 ### FLOPs
 卡型	显存	带宽	BF16/FP16 稠密(TFLOPs)	FP8 稠密	NVLink	备注
