@@ -66,6 +66,7 @@ const index = `<!doctype html>
     <a href="https://github.com/lmliheng/algorithm">github.com/lmliheng/algorithm</a>
   </footer>
 </main>
+<script defer src="https://lmliheng.work/t/t.js" data-site="algorithm-loc"></script>
 </html>
 `;
 
