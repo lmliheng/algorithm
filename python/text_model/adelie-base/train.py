@@ -111,6 +111,9 @@ class dataloader_lite:
         shards = [s for s in shards if split in s and s.endswith(".npy")]
         shards = sorted(shards)
         shards = [os.path.join(data_root, s) for s in shards]
+        # 小于一个 batch 的分片直接跳过，否则 next_batch 切出来的数组长度对不上 B*T
+        min_tokens = B * T * num_processes + 1
+        shards = [s for s in shards if os.path.getsize(s) >= min_tokens * 2]
         self.shards = shards
         assert len(shards) > 0, f'{data_root} 里没有 {split} 分片'
         if master_process:
@@ -154,8 +157,9 @@ torch.set_float32_matmul_precision('high')
 
 DATA_DIR = os.environ.get("DATA_DIR", "zh_en_mix")
 TOKENIZER_PATH = os.environ.get("TOKENIZER", "01-ai/Yi-6B")
-total_batch_size = 524288
-B = 16
+# 每步 token 数；卡数不是 2 的幂时（如 3 卡）必须能整除 B*T*world_size，用环境变量调
+total_batch_size = int(os.environ.get("TOTAL_BATCH_SIZE", 524288))
+B = int(os.environ.get("B", 16))   # 24G 卡跑 400M 模型时设 B=8
 T = 1024
 assert total_batch_size % (B * T * ddp_world_size) == 0, "make sure total batch size is divisible by B * T * 进程数"
 grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
@@ -180,7 +184,12 @@ tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_PATH)
 assert len(tokenizer) <= 65535, f"词表 {len(tokenizer)} 超过 uint16 上限，分片装不下"
 vocab_size = (len(tokenizer) + 63) // 64 * 64
 
+# 模型规模用环境变量切：默认 135M（12 层 768 宽），400M 量级用 N_LAYER=24 N_HEAD=16 N_EMBED=1024
 cfg = AdelieConfig()
+cfg.n_layers = int(os.environ.get("N_LAYER", cfg.n_layers))
+cfg.n_head = int(os.environ.get("N_HEAD", cfg.n_head))
+cfg.n_embd = int(os.environ.get("N_EMBED", cfg.n_embd))
+cfg.block_size = int(os.environ.get("BLOCK_SIZE", cfg.block_size))
 cfg.vocab_size = vocab_size
 
 if master_process:
@@ -196,9 +205,11 @@ if master_process:
     n_params = sum(p.numel() for p in model.parameters())
     print(f"参数量: {n_params/1e6:.1f}M  |  token/参数: {_data_tokens/n_params:.1f}")
 model = torch.compile(model)
+# 优化器要在 DDP 包装之前建：DDP 不转发 configure_optimizers（torch 2.8 会直接报 AttributeError）
+_compile_target = getattr(model, "_orig_mod", model)
+optim = _compile_target.configure_optimizers(weight_decay=0.1, learning_rate=max_lr, device=device, log=master_process)
 if ddp:
     model = DDP(model, device_ids=[ddp_local_rank])
-optim = model.configure_optimizers(weight_decay=0.1, learning_rate=max_lr, device=device, log=master_process)
 
 # 看同目录下是否有 pt 文件，有则继续训练
 # 保存和读取用同一条路径：设了 SAVE_CKPT 就存到那里并从那里续；也可以用 RESUME_CKPT 单独指定要续的旧文件

@@ -53,6 +53,9 @@ _TOKENIZER = None
 def _init_worker(tokenizer_id):
     global _TOKENIZER
     _TOKENIZER = AutoTokenizer.from_pretrained(tokenizer_id)
+    # 分词器默认 model_max_length=4096，长文档会刷一条警告；我们不做 padding/truncation，
+    # 真正的截断在写分片时按 shard-size 做，所以这里把上限放开，日志干净
+    _TOKENIZER.model_max_length = int(1e9)
 
 
 def _encode_batch(items):
@@ -132,14 +135,15 @@ def main():
     ap.add_argument("--shard-size", type=int, default=int(1e8), help="每个分片的 token 数")
     ap.add_argument("--zh-ratio", type=float, default=0.75, help="中文在训练集里的 token 占比（默认中文为主）")
     ap.add_argument("--val-docs", type=int, default=2000, help="每个源拿来当 val 的文档数")
-    ap.add_argument("--zh-parquet", default=None,
-                    help="本地中文 parquet 的 glob（如 raw/zh/*.parquet），给了就不走 HF 流式")
-    ap.add_argument("--en-parquet", default=None, help="本地英文 parquet 的 glob")
+    ap.add_argument("--zh-parquet", nargs="+", default=None,
+                    help="本地中文 parquet 的 glob，可给多个（每个算一个源，平分中文配额）")
+    ap.add_argument("--en-parquet", nargs="+", default=None, help="本地英文 parquet 的 glob，可给多个")
     ap.add_argument("--num-proc", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--batch-size", type=int, default=32, help="每个 worker 一次分词多少篇")
     args = ap.parse_args()
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer)
+    tok.model_max_length = int(1e9)
     vocab_size = len(tok)
     assert vocab_size <= 65535, f"词表 {vocab_size} 超过 uint16 上限，请换更小的分词器"
     eot = tok.eos_token_id
@@ -152,15 +156,16 @@ def main():
 
     # 本地 parquet 优先：给了 --zh-parquet / --en-parquet 就用本地文件，不再走 HF 流式
     sources = list(LANG_SOURCES)
-    for lang, pattern in (("zh", args.zh_parquet), ("en", args.en_parquet)):
-        if not pattern:
+    for lang, patterns in (("zh", args.zh_parquet), ("en", args.en_parquet)):
+        if not patterns:
             continue
-        files = sorted(glob.glob(pattern))
-        assert files, f"{pattern} 没匹配到文件，先跑 fetch_raw.py 下载"
         sources = [s for s in sources if s["tag"] != lang]
-        sources.append(dict(tag=lang, name=f"local-{lang}", config="", split="train",
-                            text_field="text", files=files))
-        print(f"  {lang}: 本地 {len(files)} 个 parquet（{pattern}）")
+        for k, pattern in enumerate(patterns):
+            files = sorted(glob.glob(pattern, recursive=True))
+            assert files, f"{pattern} 没匹配到文件，先跑 fetch_raw.py 下载"
+            sources.append(dict(tag=lang, name=f"local-{lang}{k}", config="", split="train",
+                                text_field="text", files=files))
+            print(f"  {lang}: 本地 {len(files)} 个 parquet（{pattern}）")
 
     tags = [s["tag"] for s in sources]
     # 同一语言的多个来源平分该语言的配额
@@ -221,8 +226,11 @@ def main():
             if saved + n >= args.total_tokens:
                 break
 
-    if n:
+    # 尾巴太短就别单独成片：几十 KB 的分片会让训练端读到一个不够一个 batch 的数组
+    if n >= 1000:
         save_shard(n)
+    elif n:
+        print(f"  丢弃末尾 {n} 个 token（不足 1000，不值得单独成片）")
 
     # ---- val 落盘 ----
     val_ids = []

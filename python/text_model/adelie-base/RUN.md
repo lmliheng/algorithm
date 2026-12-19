@@ -33,8 +33,8 @@ HF_TOKEN=... python publish_hf.py --ckpt ckpt.pt \
 | 层数 / 头数 / 维度 | 12 / 12 / 768 |
 | 上下文 | 1024 |
 | 词表 | 64,000（`01-ai/Yi-6B` 分词器 63,992 词，向上对齐到 64 的倍数） |
-| 参数量 | **134.9M** |
-| 权重 | `lm_head` 与 `wte` 共享，省 49.2M |
+| 参数量 | **134.9M**（默认）／**368.5M**（`N_LAYER=24 N_HEAD=16 N_EMBED=1024`） |
+| 权重 | `lm_head` 与 `wte` 共享，省 49.2M（135M 配置） |
 
 词表选 Yi-6B 的原因：中英都覆盖、词表 < 65,536，分片能用 uint16（磁盘和带宽都省一半）。
 换成别的分词器（如 Qwen 的 151,936）会突破 uint16 上限，必须换 dtype，不建议动。
@@ -149,11 +149,24 @@ DATA_DIR=zh_en_mix python train.py
 
 `DATA_DIR` 和 `TOKENIZER` 用环境变量覆盖；分词器必须和 `data.py` 用的是同一个。
 
+模型规模用环境变量切，默认 12 层 768 宽，369M 配置：
+
+```bash
+N_LAYER=24 N_HEAD=16 N_EMBED=1024 B=8 TOTAL_BATCH_SIZE=491520 \
+  torchrun --standalone --nproc_per_node=3 train.py
+```
+
+24G 卡跑 369M 时 `B` 必须降到 8（16 会 OOM），梯度累计自动变成 20。
+
+卡数不是 2 的幂时（比如 3 卡），`524288` 除不尽 `B*T*卡数`，会把总 batch 调成能整除的值：
+`TOTAL_BATCH_SIZE = B*T*卡数*grad_accum`。3 卡、`B=16` 时取 491520（10 次梯度累计），
+步数 8138，和 4 卡的 7629 步等价量级。
+
 ### 3.2 关键超参（train.py 顶部）
 
 | 名字 | 值 | 说明 |
 |---|---|---|
-| `total_batch_size` | 524288 | 每步 token 数（约 0.5M） |
+| `total_batch_size` | 524288 | 每步 token 数（约 0.5M）；`TOTAL_BATCH_SIZE` 环境变量可覆盖 |
 | `B` / `T` | 16 / 1024 | 单卡 micro-batch；24G 卡改 `B=8` |
 | `grad_accum_steps` | 自动 | `524288 // (B*T*world_size)` |
 | `max_lr` / `min_lr` | 6e-4 / 6e-5 | 峰值 / 最小学习率 |
@@ -333,6 +346,10 @@ hf_release/adelie-base-135m-zh/
 建议 commit message 带上 step：脚本已经写成 `upload {name} step={step}`。
 
 ## 7. 常见问题
+
+**训练跑到最后一步崩，报数组形状不对？** 数据尾巴不足一个 batch 时，旧版 `data.py` 会把它
+单独存成一个几十 KB 的分片，`next_batch` 切不出 `B*T`。现在两头都堵了：`data.py` 丢弃不足
+1000 token 的尾巴，`train.py` 的 dataloader 会跳过小于 `B*T*卡数+1` 的分片。
 
 **数据准备要多少磁盘？** 分片是 token 体积的 2 倍字节：4B token = 8 GB；8B token = 16 GB。
 
