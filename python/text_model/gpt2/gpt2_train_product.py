@@ -2,7 +2,6 @@
 # 4张 Navida L40S 48G => 7.44 × 10¹⁸ / (363 × 10¹²) / 3600 / 4 
 # 4张 4090 24G => 7.44 × 10¹⁸ / (165 × 10¹² × 4) / 3600= 3.13h
 # 4张 5090 32G => 7.44 × 10¹⁸ / (209 × 4 × 10¹²) / 3600= 2.47h
-# 续训
 
 import torch
 import torch.nn as nn
@@ -51,7 +50,6 @@ else:
 #         self.log_path=os.path.join(os.getcwd(),'train_log')
 #         self.current_record=0
 #         os.makedirs(self.log_path,exist_ok=True)
-        
 #     def record(self):
 # sys.exit()
 
