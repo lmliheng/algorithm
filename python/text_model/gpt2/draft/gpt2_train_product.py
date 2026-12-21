@@ -312,6 +312,7 @@ if master_process:
 
 train_loader=dataloader_lite(B,T,process_rank=ddp_rank,num_processes=ddp_world_size,split="train")
 val_loader=dataloader_lite(B,T,process_rank=ddp_rank,num_processes=ddp_world_size,split="val")
+
 model=GPT(GPTconfig())
 model.to(device)
 model=torch.compile(model) 
