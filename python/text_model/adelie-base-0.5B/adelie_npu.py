@@ -52,7 +52,7 @@ class dataloader_lite:
             self.num_processes=num_processes
             assert split in {"train","val"}
             
-            data_root="edu_fineweb10B"
+            data_root="data"
             shards=os.listdir(data_root)
             shards=[s for s in shards if split in s]
             shards=sorted(shards)
@@ -306,7 +306,8 @@ class Adelie(nn.Module):
         train_loader=dataloader_lite(config.B,config.T,process_rank=ddp_rank,num_processes=ddp_world_size,split="train")
         val_loader=dataloader_lite(config.B,config.T,process_rank=ddp_rank,num_processes=ddp_world_size,split="val")
         self.to(device)
-        model=torch.compile(self) 
+        # model=torch.compile(self) 
+        model=self
         if ddp:
             model=DDP(model,device_ids=[ddp_local_rank])
         optim = self.configure_optimizers(weight_decay=0.1, learning_rate=config.max_lr, device=device, log=master_process)

@@ -1,13 +1,11 @@
 
-
 激活虚拟环境：source /opt/jupyter/venv/bin/activate
 长任务进程查看：ps aux | grep python
 python demo_pt.py > output.log 覆盖写
 python demo_pt.py >> output.log 追加写
 python demo_pt.py > output.log 2>&1 输出和错误都加
 
-1. 模型类型: 因果语言模型，分类模型，世界模型(JEAP)
-
+1. 模型类型: 因果语言模型，分类模型，世界模型(JEPA)
 1. transformer
 Decoder-only
 
