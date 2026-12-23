@@ -16,8 +16,11 @@ Attention(Q, K, V) = softmax(QKᵀ / √d + mask) · V
 
 
 ## PreTrain
+### 训练文件
+模型配置，训练(单机或者分布式，支持npu/cuda)，续训，推理，日志(本地log/云端swanlab) 一个文件实现
 
 ### pre_train knowledge
+
 1. nn zero to hero-gpt2
 2. tiny-llm-zh / mini_qwen
 3. minimind
@@ -32,7 +35,7 @@ Attention(Q, K, V) = softmax(QKᵀ / √d + mask) · V
 3. 语言不通
 
 ### base各项能力
-通用，代码，安全，
+通用，代码，安全
 
 ### 示例
 ####  gpt2
@@ -52,7 +55,10 @@ RLHF： Reinforcement Learning from Human Feedback，基于人类反馈的强化
 方法	核心思想	需要奖励模型？	训练信号来源
 PPO​	用强化学习（策略梯度）直接优化，靠 Reward Model 打分	 需要单独的 RM	Reward Model 的标量分数
 DPO​	把 RL 问题变成分类问题，直接用偏好对训练	 不需要 RM	偏好数据（chosen > rejected）
+
 GRPO​	PPO 的变体，用组内相对排名代替绝对分数，省掉 RM	 不需要 RM	同一 prompt 多个输出的组内对比
+RLVR 
+
 
 演变过程：PPO(GPT)->DPO(2023)->GRPO(deepseek)
 PPO采用四个模型，DPO去掉Reward Model，直接让chosen>reject，

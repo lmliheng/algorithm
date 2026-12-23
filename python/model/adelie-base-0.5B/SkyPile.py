@@ -30,7 +30,7 @@ fw = load_dataset(
 )
 
 enc = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B-Base")  
-tok= enc.compile()
+tok = enc.compile() if hasattr(enc, "compile") else enc   # tokenizers 1.0.0 需要 compile() 并接收返回值
 eot = tok.get_vocab_size()
 
 def tokenize(doc):

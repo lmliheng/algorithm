@@ -116,7 +116,8 @@ class dataloader_lite:
         self.T = T
         if tokenizer is None:
             tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B-Base")
-            tokenizer.compile()
+            if hasattr(tokenizer, "compile"):   # tokenizers 1.0.0 需要 compile() 且要接收返回值
+                tokenizer = tokenizer.compile()
         self.tk = tokenizer
         self.tokens = []  # 当前可用的 token 缓冲（Python list[int]）
         self.pos = 0      # 下一个窗口的起点
