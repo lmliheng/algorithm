@@ -25,11 +25,19 @@ except ImportError:
 # 推理:     python adelie.py gen --ckpt ckpt.pt --prompt "你要好好" --device npu:0
 # SFT:      python adelie.py sft --ckpt ckpt.pt --data data/sft.jsonl --out sft_ckpt.pt --epochs 1 --lr 1e-5 --batch-size 4 --device npu:0
 # 多卡SFT:  torchrun --standalone --nproc_per_node=N adelie.py sft --ckpt ckpt.pt --data data/sft.jsonl --out sft_ckpt.pt
-# 继续SFT:  python adelie.py sft --resume sft_ckpt.pt --data data/sft.jsonl --out sft_ckpt.pt
+# 继续SFT:  python adelie.py sft --resume sft_ckpt.pt --data data/sft.jsonl --out sft_ckpt.pt --epochs 1
+#           （SFT 每 --save-every 步保存一次，默认 1000 步，0 表示只在每轮结束存；checkpoint 含
+#             模型 / 优化器 / step / epoch，续训会跳过已经训练过的样本，--epochs 是总轮数；
+#             --val-ratio 默认留 1% 做验证集（最多 --val-max-samples 条），--eval-every 默认每
+#             1000 步打印 val_loss/ppl 并用 --eval-prompt（内置 3 个）固定 prompt 生成看质量）
 # 对话推理: python adelie.py chat --ckpt sft_ckpt.pt --prompt "你好" --device npu:0
+# 命令行对话: python adelie.py chat --ckpt sft_ckpt.pt --device npu:0   # 不带 --prompt 进入多轮对话（/clear /exit）
+# 对话页面: python chat_server.py --ckpt sft_ckpt.pt --device npu:0 --port 8000   # 浏览器打开 http://<IP>:8000/
+# 批量推理: python batch_infer.py --ckpt sft_ckpt.pt --questions questions.json --out results.jsonl --device npu:0
 
 # --device (可写) 支持 npu / npu:0 / cuda:0 / mps / cpu，不写则自动检查（NPU → CUDA → MPS → CPU）
-# --swanlab，(训练可加) 指标上报 SwanLab 云端，不用再把输出存 txt（需先 pip install swanlab && swanlab login）
+# --swanlab，(训练可加，命名train/loss 和 sft/loss) 指标上报 SwanLab 云端，不用再把输出存 txt（需先 pip install swanlab && swanlab login） --swanlab-project Adelie --swanlab-name 12-23
+#               swanlab sync ./swanlog/run-20261224_175117-ufg70bd2 --id 0co8patj
 
 
 
@@ -258,9 +266,10 @@ class Adelie(nn.Module):
         return min_lr + coeff * (max_lr - min_lr)
 
     @torch.inference_mode()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, stop_id=None):
         """
         idx (batch,sentence)
+        temperature <= 0 时用贪心解码（评测可复现）；stop_id 非空时生成到该 token 提前结束。
         """
         self.eval()
         if not isinstance(idx, torch.Tensor):
@@ -270,13 +279,18 @@ class Adelie(nn.Module):
         for _ in range(max_new_tokens):
             idx_cond = idx if idx.size(1) <= max_len else idx[:, -max_len:]
             logits, _ = self(idx_cond)     # (batch_size, T, vocab_size)
-            logits = logits[:, -1, :] / temperature
-            if top_k is not None:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = -float('Inf')
-            probs = F.softmax(logits, dim=-1)
-            idx_next = torch.multinomial(probs, num_samples=1)
+            if temperature is not None and temperature > 0:
+                logits = logits[:, -1, :] / temperature
+                if top_k is not None:
+                    v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                    logits[logits < v[:, [-1]]] = -float('Inf')
+                probs = F.softmax(logits, dim=-1)
+                idx_next = torch.multinomial(probs, num_samples=1)
+            else:                          # 贪心解码
+                idx_next = logits[:, -1, :].argmax(dim=-1, keepdim=True)
             idx = torch.cat((idx, idx_next), dim=1)
+            if stop_id is not None and bool((idx_next == stop_id).all()):
+                break
         return idx
 
 
@@ -465,8 +479,8 @@ def fit(model, config, device, ddp, rank, world_size, master_process, resume_pat
                 swanlab_mod.log({"loss": loss_add.item(), "lr": lr, "grad_norm": float(norm),
                                  "step_time_ms": (e - s) * 1000, "tokens_per_s": tokens_per_s,
                                  "tokens": tokens_seen}, step=i)
-
-        if master_process and i % 1000 == 0:
+        save_checkpoint_size=500
+        if master_process and i % save_checkpoint_size == 0:
             tmp = save_path + ".tmp"
             torch.save({'step': i, 'total_tokens': tokens_seen, 'model': raw_model.state_dict(),
                         'optimizer': optim.state_dict(), 'loss': loss_add.item()}, tmp)
@@ -535,9 +549,13 @@ def infer(ckpt_path="ckpt.pt", prompt="你好", max_new_tokens=64,
 # 数据格式：JSONL，每行一条对话：
 # {"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}
 # 模板用 Qwen3 自带的 ChatML 特殊 token：<|im_start|>(151644) / <|im_end|>(151645)
+# 训练中每 save_every 步（默认 1000）保存一次 sft checkpoint（先写 .tmp 再 os.replace）；
+# --resume 时恢复模型/优化器/step/epoch 和本 epoch 已训练的样本数，接着往下跑。
+# 留出验证集算 val_loss，并用固定 prompt 生成文本检查质量。
 
 IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
+DEFAULT_EVAL_PROMPTS = ["你好，请介绍一下你自己。", "中国的首都是哪里？", "请用一句话解释什么是人工智能。"]
 
 
 def _load_tokenizer():
@@ -583,9 +601,62 @@ def sft_encode(tokenizer, messages, max_len):
     return x, y
 
 
+def sft_prompt_ids(tokenizer, prompt):
+    """按 ChatML 模板拼 prompt ids（含 assistant 开头的 <|im_start|>assistant\\n）。"""
+    im_start = _tok_id(tokenizer, IM_START)
+    im_end = _tok_id(tokenizer, IM_END)
+    nl = tokenizer.encode("\n", add_special_tokens=False).ids[0]
+    return ([im_start] + tokenizer.encode("user\n" + prompt, add_special_tokens=False).ids
+            + [im_end, nl, im_start] + tokenizer.encode("assistant\n", add_special_tokens=False).ids)
+
+
+@torch.no_grad()
+def sft_val_loss(model, tokenizer, samples, device, batch_size=4, max_len=1024):
+    """验证集平均 loss（按有效 token 数加权），只算 assistant 位置的 loss。"""
+    model.eval()
+    device_type = device.split(":")[0]
+    pad_id = _tok_id(tokenizer, "<|endoftext|>")
+    total_loss, total_tokens = 0.0, 0
+    for i in range(0, len(samples), batch_size):
+        pairs = [sft_encode(tokenizer, msgs, max_len) for msgs in samples[i:i + batch_size]]
+        L = max(len(x) for x, _ in pairs)
+        x = torch.full((len(pairs), L), pad_id, dtype=torch.long)
+        y = torch.full((len(pairs), L), -100, dtype=torch.long)
+        for j, (xi, yi) in enumerate(pairs):
+            x[j, :len(xi)] = xi
+            y[j, :len(yi)] = yi
+        x, y = x.to(device), y.to(device)
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+            _, loss = model(x, y)
+        n = int((y != -100).sum().item())   # 本批参与 loss 的 token 数
+        if n:
+            total_loss += float(loss.item()) * n
+            total_tokens += n
+    model.train()
+    return total_loss / total_tokens if total_tokens else float("nan")
+
+
+@torch.no_grad()
+def sft_generate(model, tokenizer, prompt, device, max_new_tokens=64,
+                 temperature=0.8, top_k=50):
+    """用 SFT 的 ChatML 模板生成一条回复，到 <|im_end|> 截断。"""
+    model.eval()
+    im_end = _tok_id(tokenizer, IM_END)
+    prompt_ids = sft_prompt_ids(tokenizer, prompt)
+    idx = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+    out = model.generate(idx, max_new_tokens, temperature=temperature, top_k=top_k)[0]
+    out = out[len(prompt_ids):].tolist()
+    if im_end in out:
+        out = out[:out.index(im_end)]
+    model.train()
+    return tokenizer.decode(out, skip_special_tokens=True)
+
+
 def sft_fit(model, config, tokenizer, data_path, device, ddp=False, rank=0, world_size=1,
             master_process=True, epochs=1, lr=1e-5, batch_size=4, save_path="sft_ckpt.pt",
-            swanlab_mod=None):
+            swanlab_mod=None, save_every=1000, resume_ckpt=None,
+            val_ratio=0.01, val_max_samples=1000, eval_every=1000,
+            gen_prompts=None, gen_tokens=64, gen_temperature=0.8, gen_top_k=50):
     with open(data_path, encoding="utf-8") as f:
         samples = [json.loads(line)["messages"] for line in f if line.strip()]
     raw_model = model.module if ddp else model
@@ -593,13 +664,64 @@ def sft_fit(model, config, tokenizer, data_path, device, ddp=False, rank=0, worl
     pad_id = _tok_id(tokenizer, "<|endoftext|>")
     device_type = device.split(":")[0]
     T = config.T
+    if gen_prompts is None:
+        gen_prompts = list(DEFAULT_EVAL_PROMPTS)
+
+    # 从数据开头留出验证集（不参与训练；按原始顺序切固定条数，续训时切分一致）
+    val_samples = []
+    if val_ratio > 0 and len(samples) > 1:
+        val_size = min(int(len(samples) * val_ratio), val_max_samples, len(samples) - 1)
+        val_size = max(1, val_size)
+        val_samples, samples = samples[:val_size], samples[val_size:]
+        if master_process:
+            print(f"SFT 验证集 {len(val_samples)} 条（val_ratio={val_ratio}，最多 {val_max_samples}），"
+                  f"训练集 {len(samples)} 条")
+
+    step = 0              # 已经完成的优化器步数（所有 rank 一致）
+    start_epoch = 0
+    start_samples = 0     # 恢复时，本 epoch 内本 rank 已经训练过的样本数
+    if resume_ckpt is not None and os.path.exists(resume_ckpt):
+        ck = torch.load(resume_ckpt, map_location="cpu", weights_only=False)
+        raw_model.load_state_dict(ck["model"])
+        if "optimizer" in ck and "step" in ck:
+            optim.load_state_dict(ck["optimizer"])
+            step = int(ck["step"])
+            start_epoch = int(ck.get("epoch", 0))
+            start_samples = int(ck.get("samples_seen_in_epoch", 0))
+            if master_process:
+                print(f"SFT 续训：{resume_ckpt} step={step} epoch={start_epoch} "
+                      f"本 epoch 已训练 {start_samples} 条样本")
+        elif master_process:
+            print(f"{resume_ckpt} 没有 optimizer/step（旧格式），只加载权重、从第 0 步开始")
+        ck = None
+    elif resume_ckpt is not None and master_process:
+        print(f"没找到 {resume_ckpt}，SFT 从第 0 步开始")
+
+    per_rank = (len(samples) // (batch_size * world_size)) * batch_size   # 每个 rank 每个 epoch 的样本数
+
+    def save(epoch, in_epoch_samples, loss_val):
+        if not master_process:
+            return
+        tmp = save_path + ".tmp"
+        torch.save({"model": raw_model.state_dict(),
+                    "optimizer": optim.state_dict(),
+                    "step": step, "epoch": epoch,
+                    "samples_seen_in_epoch": in_epoch_samples,
+                    "loss": float(loss_val)}, tmp)
+        os.replace(tmp, save_path)
+
     model.train()
-    step = 0
-    for epoch in range(epochs):
-        random.shuffle(samples)
-        per_rank = (len(samples) // (batch_size * world_size)) * batch_size
+    last_loss = None
+    for epoch in range(start_epoch, epochs):
+        # 每个 epoch 用固定种子洗牌：所有 rank 顺序一致，续训时也能复现同一顺序
+        rng = random.Random(1337 + epoch)
+        rng.shuffle(samples)
         my = samples[rank * per_rank:(rank + 1) * per_rank]   # 多卡各 rank 取不同数据，保证步数一致
-        for i in range(0, len(my), batch_size):
+        skip = start_samples if epoch == start_epoch else 0
+        skip = min(skip, len(my)) // batch_size * batch_size  # 按 batch 对齐
+        if skip and master_process:
+            print(f"epoch {epoch} 跳过本 rank 已训练的 {skip} 条样本")
+        for i in range(skip, len(my), batch_size):
             pairs = [sft_encode(tokenizer, msgs, T) for msgs in my[i:i + batch_size]]
             L = max(len(x) for x, _ in pairs)                 # 批内按最长样本 pad 到 L
             x = torch.full((len(pairs), L), pad_id, dtype=torch.long)
@@ -616,28 +738,59 @@ def sft_fit(model, config, tokenizer, data_path, device, ddp=False, rank=0, worl
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optim.step()
             step += 1
+            last_loss = loss.item()
             if master_process and step % 10 == 0:
-                print(f"sft step {step} epoch {epoch} | loss: {loss.item():.4f} | norm: {norm:.4f} | "
+                print(f"sft step {step} epoch {epoch} | loss: {last_loss:.4f} | norm: {norm:.4f} | "
                       f"time: {(time.time()-t0)*1000:.0f}ms")
             if master_process and swanlab_mod is not None:
-                swanlab_mod.log({"loss": loss.item(), "lr": lr, "grad_norm": float(norm),
-                                 "step_time_ms": (time.time() - t0) * 1000, "epoch": epoch}, step=step)
+                swanlab_mod.log({"sft/loss": last_loss, "sft/lr": lr, "sft/grad_norm": float(norm),
+                                 "sft/step_time_ms": (time.time() - t0) * 1000, "sft/epoch": epoch}, step=step)
+            if save_every > 0 and step % save_every == 0:
+                save(epoch, min(i + batch_size, len(my)), last_loss)
+            # 验证集 val_loss + 固定 prompt 生成检查（每 eval_every 步，或每轮最后一步）
+            epoch_done = i + batch_size >= len(my)
+            if (eval_every > 0 and step % eval_every == 0) or epoch_done:
+                if ddp:
+                    dist.barrier()          # rank0 做验证/生成，其它卡在这里等
+                if master_process:
+                    if val_samples:
+                        vloss = sft_val_loss(raw_model, tokenizer, val_samples, device,
+                                             batch_size=batch_size, max_len=T)
+                        if math.isnan(vloss):
+                            print(f"sft step {step} epoch {epoch} | val_loss: nan")
+                        else:
+                            print(f"sft step {step} epoch {epoch} | val_loss: {vloss:.4f} | "
+                                  f"ppl: {math.exp(min(vloss, 50)):.2f}")
+                            if swanlab_mod is not None:
+                                swanlab_mod.log({"sft/val_loss": vloss,
+                                                 "sft/val_ppl": math.exp(min(vloss, 50))}, step=step)
+                    for p in gen_prompts:
+                        txt = sft_generate(raw_model, tokenizer, p, device,
+                                           max_new_tokens=gen_tokens,
+                                           temperature=gen_temperature, top_k=gen_top_k)
+                        print(f"sft step {step} | 生成 [{p}] -> {txt!r}")
+                if ddp:
+                    dist.barrier()
         if master_process:
-            torch.save({"model": raw_model.state_dict()}, save_path)
+            save(epoch + 1, 0, last_loss)   # 一轮结束后存：记录下一轮起点
             print(f"SFT 第 {epoch + 1} 轮完成，已保存 {save_path}")
     return raw_model
 
 
 def sft_main(ckpt_path="ckpt.pt", data_path="data/sft.jsonl", save_path="sft_ckpt.pt",
              epochs=1, lr=1e-5, batch_size=4, device_arg=None,
-             use_swanlab=False, swanlab_project="unknown", swanlab_name=None):
+             use_swanlab=False, swanlab_project="unknown", swanlab_name=None,
+             resume_path=None, save_every=1000,
+             val_ratio=0.01, val_max_samples=1000, eval_every=1000,
+             gen_prompts=None, gen_tokens=64, gen_temperature=0.8, gen_top_k=50):
     device, ddp, rank, local_rank, world_size, master_process = setup_distributed(device_arg)
     torch.manual_seed(1337)
     config = AdelieConfig()
     model = Adelie(config)
-    if not os.path.exists(ckpt_path):
-        raise SystemExit(f"找不到预训练 checkpoint: {ckpt_path}")
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    init_path = resume_path or ckpt_path
+    if not os.path.exists(init_path):
+        raise SystemExit(f"找不到 checkpoint: {init_path}")
+    ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
     state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
     model.load_state_dict(state)
     model.to(device)
@@ -662,7 +815,11 @@ def sft_main(ckpt_path="ckpt.pt", data_path="data/sft.jsonl", save_path="sft_ckp
     try:
         sft_fit(model, config, tokenizer, data_path, device, ddp=ddp, rank=rank, world_size=world_size,
                 master_process=master_process, epochs=epochs, lr=lr, batch_size=batch_size,
-                save_path=save_path, swanlab_mod=swanlab_mod)
+                save_path=save_path, swanlab_mod=swanlab_mod,
+                save_every=save_every, resume_ckpt=resume_path,
+                val_ratio=val_ratio, val_max_samples=val_max_samples, eval_every=eval_every,
+                gen_prompts=gen_prompts, gen_tokens=gen_tokens,
+                gen_temperature=gen_temperature, gen_top_k=gen_top_k)
     finally:
         if swanlab_mod is not None:
             swanlab_mod.finish()
@@ -670,17 +827,24 @@ def sft_main(ckpt_path="ckpt.pt", data_path="data/sft.jsonl", save_path="sft_ckp
             dist.destroy_process_group()
 
 
+def _load_sft_model(ckpt_path, device_arg=None):
+    """加载 SFT checkpoint，返回 (model, config, device)。"""
+    device = pick_device(device_arg)
+    config = AdelieConfig()
+    model = Adelie(config)
+    if not os.path.exists(ckpt_path):
+        raise SystemExit(f"找不到 checkpoint: {ckpt_path}")
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    model.load_state_dict(state)
+    return model.to(device).eval(), config, device
+
+
 @torch.no_grad()
 def chat(ckpt_path="sft_ckpt.pt", prompt="你好", max_new_tokens=128,
          temperature=0.8, top_k=50, device_arg=None):
     """按 SFT 的 ChatML 模板拼 prompt，生成到 <|im_end|> 为止。"""
-    device = pick_device(device_arg)
-    config = AdelieConfig()
-    model = Adelie(config)
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-    model.load_state_dict(state)
-    model.to(device).eval()
+    model, config, device = _load_sft_model(ckpt_path, device_arg)
     tk = _load_tokenizer()
     im_start = _tok_id(tk, IM_START)
     im_end = _tok_id(tk, IM_END)
@@ -688,11 +852,57 @@ def chat(ckpt_path="sft_ckpt.pt", prompt="你好", max_new_tokens=128,
     prompt_ids = ([im_start] + tk.encode("user\n" + prompt, add_special_tokens=False).ids
                   + [im_end, nl, im_start] + tk.encode("assistant\n", add_special_tokens=False).ids)
     idx = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-    out = model.generate(idx, max_new_tokens, temperature=temperature, top_k=top_k)[0]
+    out = model.generate(idx, max_new_tokens, temperature=temperature, top_k=top_k,
+                         stop_id=im_end)[0]
     out = out[len(prompt_ids):].tolist()
     if im_end in out:
         out = out[:out.index(im_end)]
     return tk.decode(out, skip_special_tokens=True)
+
+
+@torch.no_grad()
+def chat_interactive(ckpt_path="sft_ckpt.pt", max_new_tokens=128,
+                     temperature=0.8, top_k=50, device_arg=None):
+    """命令行多轮对话：模型只加载一次，输入回车发送，/clear 清空历史，/exit 或 Ctrl+D 退出。"""
+    model, config, device = _load_sft_model(ckpt_path, device_arg)
+    tk = _load_tokenizer()
+    im_start = _tok_id(tk, IM_START)
+    im_end = _tok_id(tk, IM_END)
+    nl = tk.encode("\n", add_special_tokens=False).ids[0]
+    history = []   # [(role, content)]
+    max_prompt = max(1, config.T - max_new_tokens)   # 给生成留出位置
+    print(f"已加载 {ckpt_path}（{device}）。直接输入内容回车发送；/clear 清空历史，/exit 或 Ctrl+D 退出。")
+    while True:
+        try:
+            user = input("\n你> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not user:
+            continue
+        if user in ("/exit", "/quit", "exit", "quit"):
+            break
+        if user == "/clear":
+            history.clear()
+            print("已清空对话历史。")
+            continue
+        history.append(("user", user))
+        ids = []
+        for role, content in history:
+            ids += [im_start] + tk.encode(role + "\n", add_special_tokens=False).ids
+            ids += tk.encode(content, add_special_tokens=False).ids + [im_end, nl]
+        ids += [im_start] + tk.encode("assistant\n", add_special_tokens=False).ids
+        if len(ids) > max_prompt:                    # 超长从左侧截断
+            ids = ids[-max_prompt:]
+        idx = torch.tensor([ids], dtype=torch.long, device=device)
+        out = model.generate(idx, max_new_tokens, temperature=temperature, top_k=top_k,
+                             stop_id=im_end)[0]
+        out = out[len(ids):].tolist()
+        if im_end in out:
+            out = out[:out.index(im_end)]
+        reply = tk.decode(out, skip_special_tokens=True).strip()
+        print(f"Adelie> {reply}")
+        history.append(("assistant", reply))
 
 
 def main():
@@ -727,15 +937,31 @@ def main():
     p_sft.add_argument("--device", default=None,
                        help="指定设备，如 npu / npu:0 / cuda:0 / mps / cpu；不写则自动检查")
     p_sft.add_argument("--resume", dest="resume_sft", default=None,
-                       help="从上次 SFT 的 sft_ckpt.pt 继续训练（不填就从 --ckpt 预训练权重开始）")
+                       help="从上次 SFT 的 sft_ckpt.pt 继续训练（加载模型/优化器/step/epoch 并跳过已训练样本；"
+                            "不填就从 --ckpt 预训练权重开始）")
+    p_sft.add_argument("--save-every", type=int, default=1000,
+                       help="SFT 每多少步保存一次 checkpoint（默认 1000；0 表示只在每轮结束保存）")
+    p_sft.add_argument("--val-ratio", type=float, default=0.01,
+                       help="留多少数据做验证集（默认 0.01 即 1%%；0 表示不划分验证集）")
+    p_sft.add_argument("--val-max-samples", type=int, default=1000,
+                       help="验证集最多多少条样本（默认 1000）")
+    p_sft.add_argument("--eval-every", type=int, default=1000,
+                       help="每多少步做一次 val_loss 和固定 prompt 生成检查（默认 1000；0 表示只在每轮结束）")
+    p_sft.add_argument("--eval-prompt", dest="eval_prompts", action="append", default=None,
+                       help="固定生成检查用的 prompt，可重复传多个；不填用内置的 3 个默认 prompt")
+    p_sft.add_argument("--gen-tokens", type=int, default=64,
+                       help="生成检查的最大新 token 数（默认 64）")
+    p_sft.add_argument("--gen-temperature", type=float, default=0.8)
+    p_sft.add_argument("--gen-top-k", type=int, default=50)
     p_sft.add_argument("--swanlab", action="store_true",
                        help="用 SwanLab 云端记录 SFT 指标（需先 pip install swanlab && swanlab login）")
     p_sft.add_argument("--swanlab-project", default=os.environ.get("SWANLAB_PROJECT", "unknown"))
     p_sft.add_argument("--swanlab-name", default=os.environ.get("SWANLAB_NAME"))
 
-    p_chat = sub.add_parser("chat", help="SFT 后的指令对话推理")
+    p_chat = sub.add_parser("chat", help="SFT 后的指令对话推理（不传 --prompt 进入命令行多轮对话）")
     p_chat.add_argument("--ckpt", default="sft_ckpt.pt")
-    p_chat.add_argument("--prompt", default="你好")
+    p_chat.add_argument("--prompt", default=None,
+                        help="单轮推理的 prompt；不填则进入命令行多轮对话（/clear 清空，/exit 退出）")
     p_chat.add_argument("--max-new-tokens", type=int, default=128)
     p_chat.add_argument("--temperature", type=float, default=0.8)
     p_chat.add_argument("--top-k", type=int, default=50)
@@ -746,11 +972,20 @@ def main():
     if args.mode == "train":
         train_main(args.resume, args.device, args.swanlab, args.swanlab_project, args.swanlab_name)
     elif args.mode == "sft":
-        sft_main(args.resume_sft or args.ckpt, args.data, args.out,
+        sft_main(args.ckpt, args.data, args.out,
                  args.epochs, args.lr, args.batch_size, args.device,
-                 args.swanlab, args.swanlab_project, args.swanlab_name)
+                 args.swanlab, args.swanlab_project, args.swanlab_name,
+                 resume_path=args.resume_sft, save_every=args.save_every,
+                 val_ratio=args.val_ratio, val_max_samples=args.val_max_samples,
+                 eval_every=args.eval_every, gen_prompts=args.eval_prompts,
+                 gen_tokens=args.gen_tokens, gen_temperature=args.gen_temperature,
+                 gen_top_k=args.gen_top_k)
     elif args.mode == "chat":
-        print(chat(args.ckpt, args.prompt, args.max_new_tokens, args.temperature, args.top_k, args.device))
+        if args.prompt is None:
+            chat_interactive(args.ckpt, args.max_new_tokens, args.temperature,
+                             args.top_k, args.device)
+        else:
+            print(chat(args.ckpt, args.prompt, args.max_new_tokens, args.temperature, args.top_k, args.device))
     else:
         print(infer(args.ckpt, args.prompt, args.max_new_tokens, args.temperature, args.top_k, args.device))
 

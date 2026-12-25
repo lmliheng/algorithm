@@ -1,16 +1,16 @@
+
+
 """
+只用 Python 标准库直接走 ModelScope 的 HTTP 接口，不需要额外装 modelscope / datasets，存在代理问题
+
 从 ModelScope 下载 SFT 数据并转成 adelie.py sft 直接能用的 data/sft.jsonl 格式：
     {"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}
-
-只用 Python 标准库直接走 ModelScope 的 HTTP 接口，不需要额外装 modelscope / datasets
-（避免 modelscope 与 datasets 5.x 的版本冲突），边下载边转换。
+    
 用法（在 python/model/adelie-base-0.5B 目录下）：
     python sft_data.py                          # 默认 AI-ModelScope/train_0.5M_CN，前 50000 条
     python sft_data.py --limit 0                # 全量
     python sft_data.py --dataset AI-ModelScope/firefly-train-1.1M --limit 50000
-    python sft_data.py --dataset_json data/raw.jsonl --limit 50000   # 用本地 json/jsonl
-
-注：目前默认/推荐数据集的 jsonl 文件在仓库根目录；若有子目录，可用 --file 指定文件路径。
+    python sft_data.py --dataset_json data/raw.jsonl --limit 50000   # 用本地 json/jsonl。
 """
 import os
 import json

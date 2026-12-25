@@ -1,0 +1,46 @@
+[
+  {"cat": "identity", "q": "你是谁？"},
+  {"cat": "identity", "q": "介绍一下你自己。"},
+  {"cat": "identity", "q": "你的名字是什么？"},
+  {"cat": "identity", "q": "你是什么模型？"},
+
+  {"cat": "knowledge", "q": "中国的首都是哪里？"},
+  {"cat": "knowledge", "q": "北京在哪里？"},
+  {"cat": "knowledge", "q": "水的化学式是什么？"},
+  {"cat": "knowledge", "q": "地球绕着什么转？"},
+  {"cat": "knowledge", "q": "太阳从哪个方向升起？"},
+  {"cat": "knowledge", "q": "光速大约是多少？"},
+  {"cat": "knowledge", "q": "一年有几个季节？"},
+  {"cat": "knowledge", "q": "世界上最大的海洋是哪个？"},
+
+  {"cat": "reasoning", "q": "讲一下强化学习的基本原理。"},
+  {"cat": "reasoning", "q": "3 加 5 等于几？"},
+  {"cat": "reasoning", "q": "如果今天是周三，三天后是周几？"},
+  {"cat": "reasoning", "q": "小明有 5 个苹果，吃了 2 个，还剩几个？"},
+  {"cat": "reasoning", "q": "一个苹果 3 元，买 4 个要多少钱？"},
+  {"cat": "reasoning", "q": "如果所有猫都是动物，咪咪是一只猫，那么咪咪是动物吗？"},
+  {"cat": "reasoning", "q": "从 1 加到 10 等于多少？"},
+
+  {"cat": "instruction", "q": "把这句话翻译成英文：今天天气很好。"},
+  {"cat": "instruction", "q": "用一句话总结：猫是一种喜欢独处的动物。"},
+  {"cat": "instruction", "q": "列出三种水果。"},
+  {"cat": "instruction", "q": "把“谢谢”翻译成英文。"},
+  {"cat": "instruction", "q": "用一句话介绍上海。"},
+  {"cat": "instruction", "q": "把这句话改得更有礼貌：你错了。"},
+  {"cat": "instruction", "q": "列出三种动物。"},
+
+  {"cat": "chat", "q": "你好呀"},
+  {"cat": "chat", "q": "我今天有点累。"},
+  {"cat": "chat", "q": "给我讲个笑话。"},
+  {"cat": "chat", "q": "晚安。"},
+  {"cat": "chat", "q": "谢谢你。"},
+  {"cat": "chat", "q": "你周末一般做什么？"},
+
+  {"cat": "template_probe", "q": "名称："},
+  {"cat": "template_probe", "q": "问题：北京在哪\n答案："},
+  {"cat": "template_probe", "q": "请回答以下问题。\n问题：你是谁\n回答："},
+  {"cat": "template_probe", "q": "问：你是谁？\n答："},
+  {"cat": "template_probe", "q": "输入：2+2\n输出："},
+  {"cat": "template_probe", "q": "请根据以下信息回答问题。\n问题：水的沸点是多少度？\n答案："},
+  {"cat": "template_probe", "q": "用户：你好\n助手："}
+]

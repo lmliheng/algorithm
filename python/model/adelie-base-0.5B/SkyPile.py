@@ -10,15 +10,18 @@ shard_size = int(1e8)  # 100M tokens per shard
 DATA_CACHE_DIR = os.path.join(os.path.dirname(__file__), local_dir)
 os.makedirs(DATA_CACHE_DIR, exist_ok=True)
 
-# 假设你用 modelscope download 下到了这个目录（见下方命令）
+
 # modelscope download --dataset modelscope/SkyPile-150B \
-#   --include "data/2020-40_zh_head_00*.jsonl" \
+#   --include "data/2020-40_zh_*.jsonl" \
+#   --include "data/2020-45_zh_*.jsonl" \
 #   --local_dir /workspace/adelie/data
-# modelscope download --dataset modelscope/SkyPile-150B \
-#   --include "data/2020-*_zh_head_*.jsonl" \
-#   --local_dir /workspace/adelie/data
+# ls data/data/*.jsonl
+# mkdir -p /workspace/done_jsonl && mv data/data/*.jsonl /workspace/done_jsonl/ 把解析过的jsonl挪位置
+# 全量是 437 个 jsonl、665 GB，每个 jsonl 约 1.2GB，约 2.7 亿 token， 约 2.5 个 100M 分片
+
+
 SKYPILE_DIR = "/workspace/adelie/"
-jsonl_files = sorted(glob.glob(os.path.join(SKYPILE_DIR, "**", "*.jsonl"), recursive=True))
+jsonl_files = sorted(glob.glob(os.path.join(SKYPILE_DIR, "data", "data", "*.jsonl"))) # jsonal注意别把sft 数据带进去
 assert jsonl_files, f"没找到 jsonl 文件，检查 {SKYPILE_DIR}"
 print(f"找到 {len(jsonl_files)} 个 jsonl 分片")
 
@@ -30,7 +33,7 @@ fw = load_dataset(
 )
 
 enc = Tokenizer.from_pretrained("Qwen/Qwen3-0.6B-Base")  
-tok = enc.compile() if hasattr(enc, "compile") else enc   # tokenizers 1.0.0 需要 compile() 并接收返回值
+tok= enc.compile()
 eot = tok.get_vocab_size()
 
 def tokenize(doc):
@@ -48,9 +51,12 @@ def write_datafile(filename, tokens_np):
 
 
 if __name__ == "__main__":
-    nprocs = max(1, os.cpu_count() // 2)
+    nprocs = max(1, min(os.cpu_count() // 2, 16))
+    train_shards = sorted(glob.glob(os.path.join(DATA_CACHE_DIR, "skypile_train_*.npy")))
+    shard_index = int(os.path.basename(train_shards[-1])[14:20]) + 1 if train_shards else 0
+    print(f"已有 {len(train_shards)} 个 train 分片，从 shard {shard_index} 开始写")
     with mp.Pool(nprocs) as pool:
-        shard_index = 0
+        # shard_index = 0
         all_tokens_np = np.empty((shard_size,), dtype=np.int32)
         token_count = 0
         progress_bar = None
