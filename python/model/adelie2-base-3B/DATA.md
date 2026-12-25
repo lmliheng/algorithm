@@ -1,0 +1,127 @@
+# Adelie 2 代（3B MoE）预训练数据：60B 配方与命令
+
+目标：**总 60B tokens = 通用 40B + 数学/代码/推理/指令 20B**，留约 1000 条（~1M tokens）做验证集。
+
+两个脚本都在本目录下，纯 Python 标准库下载 + 分词（分词需要 `tokenizers`，读 parquet 需要 `pyarrow`）：
+
+- `download_data.py`：从 ModelScope 下载（断点续传、按大小跳过已完成文件、支持预设）
+- `tokenize_data.py`：流式分词并按权重混合，输出 `adelie2.py` 的 `dataloader_lite` 直接读取的 `.npy` 分片
+
+下文命令默认在 `python/model/adelie2-base-3B/` 目录、数据放在 `/workspace/adelie/data`（按你的机器路径改 `--out-dir` / `--source` 即可）。
+
+## 1. 下载
+
+先看预设和计划（`--dry-run` 不下载）：
+
+```bash
+python download_data.py --list-presets
+python download_data.py --preset skypile_zh --out-dir data/raw --max-files 125 --dry-run
+```
+
+60B 配方对应的一组下载命令（约 227GB 原始数据；文件数按每片约 0.3-0.9B tokens 估算，够用即可）：
+
+```bash
+# 通用 40B：SkyPile-150B 中文网页（每文件约 0.27-0.34B tokens / 1.5GB）取 125 个 ≈ 40B
+python download_data.py --preset skypile_zh --out-dir data/raw --max-files 125
+
+# 数学 8B：Nemotron-CC-Math-v1 4plus（每片约 0.9B tokens / 1.25GB）取 10 个 ≈ 9B
+python download_data.py --preset nemotron_math --out-dir data/raw --max-files 10
+
+# 数学/推理补充 2B：OpenMathReasoning cot（每片约 0.14B tokens / 220MB）取 20 个 ≈ 2.8B
+python download_data.py --preset openmath_reasoning --out-dir data/raw --max-files 20
+
+# 代码 7B：Nemotron-Pretraining-Code-v1 Synthetic-Code（每片约 0.68B tokens / 700MB）取 15 个 ≈ 10B
+python download_data.py --preset nemotron_code --out-dir data/raw --max-files 15
+
+# 代码推理 3B：OpenCodeReasoning split_0（30 个共约 4.8B tokens / 7.2GB）全下
+python download_data.py --preset opencode_reasoning --out-dir data/raw
+
+# 指令数据（约 0.6B tokens，总共 ~2GB）：OpenOrca + Alpaca 中文 + CodeAlpaca + MetaMathQA + GSM8K
+for p in openorca alpaca_gpt4_zh codealpaca metamathqa gsm8k; do
+  python download_data.py --preset $p --out-dir data/raw
+done
+```
+
+可选：通用语料也可以混一部分 `chinese_fineweb_edu_v2`（每片约 0.44B tokens / 1GB）：
+
+```bash
+python download_data.py --preset chinese_fineweb_edu_v2 --out-dir data/raw --max-files 40
+```
+
+下载特点：
+- 保存为 `data/raw/<数据集名>/<原路径>`，例如 `data/raw/modelscope__SkyPile-150B/data/2020-40_zh_head_0000.jsonl`
+- 中断重跑同一条命令会自动跳过已完整文件，未完成的 `.part` 用 HTTP Range 续传
+- `--max-bytes 200e9` 可代替 `--max-files` 控制体积；`--offset N` 可分批/多机下载
+
+## 2. 分词 + 按 60B 配比混合
+
+一条命令把所有源按权重混进同一串分片（权重不必加起来等于 60，脚本按比例分配；某源用完会自动把剩余比例分给其它源并打印提示）：
+
+```bash
+python tokenize_data.py \
+  --source general=40:data/raw/modelscope__SkyPile-150B \
+  --source math=6:data/raw/nv-community__Nemotron-CC-Math-v1 \
+  --source openmath=2:data/raw/AI-ModelScope__OpenMathReasoning \
+  --source code=7:data/raw/jordangong__Nemotron-Pretraining-Code-v1 \
+  --source reasoning=3:data/raw/AI-ModelScope__OpenCodeReasoning \
+  --source openorca=0.45:data/raw/AI-ModelScope__OpenOrca \
+  --source metamath=0.1:data/raw/AI-ModelScope__MetaMathQA \
+  --source alpaca_zh=0.05:data/raw/AI-ModelScope__alpaca-gpt4-data-zh \
+  --source codealpaca=0.03:data/raw/AI-ModelScope__CodeAlpaca-20k \
+  --source gsm8k=0.02:data/raw/AI-ModelScope__gsm8k \
+  --out-dir data --tokens-per-shard 100000000 --val-shards 1 --val-tokens 1000000 \
+  --resume
+```
+
+说明：
+- 权重 58.65 → 60B 总量时：通用 ≈ 40.9B（68.2%），数学/推理/代码/指令 ≈ 19.1B（31.8%），符合 40B + 20B 的目标；想更偏数学/代码直接改权重即可
+- `--out-dir data` 生成：
+  - `data_val_000000.npy`：约 1M tokens（~1000 条，8 卡 eval 10 步也够读）
+  - `data_train_000001.npy`、`data_train_000002.npy` …：每个 100M tokens，共约 600 个（60B tokens × int32 = 240GB）
+- 每篇文档前自动插入 `<eot>` 分隔符（id = `tokenizer.get_vocab_size()` = 151665 < 151936）
+- 支持 `--resume`：从 `data_tokenize_state.json` 续跑；崩溃后最多重新分词各数据源当前那一个文件到断点位置
+- 自动识别字段：
+  - `text` / `content`（SkyPile、Nemotron-Math、Nemotron-Code、Chinese-FineWeb-Edu）
+  - `problem` + `generated_solution` / `solution` (+ `answer`/`expected_answer`)（OpenMathReasoning、NuminaMath）
+  - `input` + `output` (+ `solution`)（OpenCodeReasoning）
+  - `question` + `answer`（GSM8K、MetaMathQA）
+  - `instruction` + `input` + `output`（Alpaca、CodeAlpaca）
+  - `system_prompt` + `question` + `response`（OpenOrca）
+  - `messages` 列表（ChatML 风格拼成纯文本）
+- 小样本自测（不会碰正式目录）：
+
+```bash
+python tokenize_data.py --input data/raw/AI-ModelScope__gsm8k \
+  --out-dir /tmp/tok_test --tokens-per-shard 2000 --val-tokens 1000 --max-tokens 5000
+```
+
+磁盘估算：60B int32 分片约 **240GB**，加上原始下载约 227GB，合计需要约 **470GB+** 可用空间；空间紧就先少下通用文件、分批跑。
+
+## 3. 开始训练
+
+分片放在 `data/` 后（`dataloader_lite` 会找文件名含 `train` / `val` 的 `.npy`）：
+
+```bash
+# 8 卡 NPU（4 份数据副本，每 2 卡 FSDP 分片）
+torchrun --standalone --nproc_per_node=8 adelie2.py train \
+  --device npu --data-dir data --resume ckpt.pt --fsdp-shard 2 \
+  --save-every 1000 --swanlab --swanlab-project Adelie2 --swanlab-name 60B
+
+# 2 卡 NPU（1 份数据副本，2 卡分片）
+torchrun --standalone --nproc_per_node=2 adelie2.py train \
+  --device npu --data-dir data --resume ckpt.pt --fsdp-shard 2
+
+# 单卡
+python adelie2.py train --device npu:0 --data-dir data --resume ckpt.pt
+```
+
+- 多卡时 `--resume` 指 FSDP DCP 目录（默认 `ckpt.pt` 会建同名目录；首次不存在会自动从头训练）
+- 从 checkpoint 续训会按已训练 tokens 跳过对应数据批次；单进程/多卡逻辑一致
+- 训练日志每 10 步打印 ce/loss/aux/z/load/drop/norm/吞吐/累计 tokens，每 100 步跑验证集（默认 10 个 micro-batch），每 `--save-every` 步保存
+- 训练配置在 `adelie2.py` 的 `AdelieConfig`：`total_batch_size=1<<20`（1M tokens/步），`max_steps=57220`（≈60B）；`T=8192`、`B=1`；8 卡时梯度累计 16 个 micro-batch
+- 多卡 FSDP 保存的是 DCP 目录（`ckpt.pt/`），`gen` / `sft` 读单文件：先合并：
+
+```bash
+python adelie2.py merge --ckpt ckpt.pt --out ckpt_merged.pt
+python adelie2.py gen --ckpt ckpt_merged.pt --prompt "你好" --device npu:0
+```

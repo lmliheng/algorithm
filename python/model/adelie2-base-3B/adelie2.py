@@ -14,19 +14,22 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 import numpy as np
 try:
     # 注册 torch.npu 设备后端
-    import torch_npu  
+    import torch_npu
 except ImportError:
     torch_npu = None
 
-# 模型 + 数据 + 训练 + 推理
+# ===== Adelie 2 代（3B 总参 / 0.5B 激活的 MoE）=====
+# 结构：RMSNorm + GQA(全注意力) / chunkwise 线性注意力 3:1 混搭 + RoPE + QK norm
+#       + SwiGLU 共享/路由专家 MoE（32 专家 top-2，共享 1 个，aux loss + z-loss，路由器 FP32）
+#       + untied embedding / lm_head；上下文 8k；训练用 FSDP2（2 卡一组分片，8 卡=4 份数据副本）
 # 单卡训练: python adelie2.py train --device npu:0 > train.log 2>&1
 # 多卡训练: torchrun --standalone --nproc_per_node=N adelie2.py train --swanlab
-# > train.log 2>&1 或者 --swanlab
+# 合并多卡 DCP: python adelie2.py merge --ckpt ckpt.pt --out ckpt_merged.pt
 # 推理:     python adelie2.py gen --ckpt ckpt.pt --prompt "你要好好" --device npu:0
 # SFT:      python adelie2.py sft --ckpt ckpt.pt --data data/sft.jsonl --out sft_ckpt.pt --epochs 1 --lr 1e-5 --batch-size 4 --device npu:0
 # 多卡SFT:  torchrun --standalone --nproc_per_node=N adelie2.py sft --ckpt ckpt.pt --data data/sft.jsonl --out sft_ckpt.pt
-# 继续SFT:  python adelie2.py sft --resume sft_ckpt.pt --data data/sft.jsonl --out sft_ckpt.pt
 # 对话推理: python adelie2.py chat --ckpt sft_ckpt.pt --prompt "你好" --device npu:0
+# 数据：python download_data.py --list   # 看内置数据集；python tokenize_data.py --help
 
 # --device (可写) 支持 npu / npu:0 / cuda:0 / mps / cpu，不写则自动检查（NPU → CUDA → MPS → CPU）
 # --swanlab，(训练可加) 指标上报 SwanLab 云端，不用再把输出存 txt（需先 pip install swanlab && swanlab login）
@@ -39,9 +42,9 @@ class dataloader_lite:
         self.B, self.T = B, T
         self.process_rank = process_rank
         self.num_processes = num_processes
-        shards = sorted(s for s in os.listdir(data_root) if split in s)
+        shards = sorted(s for s in os.listdir(data_root) if split in s and s.endswith(".npy"))
         self.shards = [os.path.join(data_root, s) for s in shards]
-        assert len(self.shards) > 0, f'{split}不存在分片'
+        assert len(self.shards) > 0, f'{data_root} 下 {split} 分片不存在（先用 tokenize_data.py 生成 data_*_{split}_*.npy）'
         if verbose:
             print(f"{split}中有{len(self.shards)}个shards")
         self.current_shard = 0
@@ -71,239 +74,506 @@ class dataloader_lite:
     def load_tokens(filename):
         return torch.tensor(np.load(filename), dtype=torch.long)
 
-class LayerNorm(nn.Module): # 加了bias=False的归一化层
-    def __init__(self, ndim, bias):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(ndim))
-        self.bias = nn.Parameter(torch.zeros(ndim)) if bias else None
-    def forward(self, input):
-        return F.layer_norm(input, self.weight.shape, self.weight, self.bias, 1e-5)
 
-def build_rope_cache(seq_len, head_dim, device, base=10000.0):
-    """返回 cos, sin，形状都是 (seq_len, head_dim)，供 rotate 用。"""
-    # 频率：theta_i = base^(-2i/d)，i = 0..d/2-1
-    inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
-    t = torch.arange(seq_len, device=device).float()          # (T,)
-    freqs = torch.outer(t, inv_freq)                          # (T, d/2)
-    emb = torch.cat([freqs, freqs], dim=-1)                   # (T, d)  —— 前后半拼接
-    return emb.cos(), emb.sin()
+# ===== 基础层 =====
+
+class RMSNorm(nn.Module):
+    """无 bias 的 RMSNorm；内部用 FP32 归一化再转回输入 dtype。"""
+    def __init__(self, dim, eps=1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x):
+        dtype = x.dtype
+        xf = x.float()
+        y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (y * self.weight.float()).to(dtype)
+
+
+class RoPECache(nn.Module):
+    """预先算好的 RoPE cos/sin 表，形状 (block_size, head_dim)。"""
+    def __init__(self, block_size, head_dim, base=10000.0):
+        super().__init__()
+        inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2).float() / head_dim))
+        t = torch.arange(block_size).float()
+        freqs = torch.outer(t, inv_freq)
+        emb = torch.cat([freqs, freqs], dim=-1)
+        self.register_buffer("cos", emb.cos(), persistent=False)
+        self.register_buffer("sin", emb.sin(), persistent=False)
+
+
 def apply_rope(x, cos, sin):
-    """x: (B, nh, T, hd)；cos/sin: (T, hd)。原地不改，返回旋转后的新张量。"""
-    T = x.size(-2)
-    cos = cos[:T].unsqueeze(0).unsqueeze(0)   # (1,1,T,hd)
-    sin = sin[:T].unsqueeze(0).unsqueeze(0)
-    # 旋转：把后半维挪到前半维取负，即 rotate_half
-    x1, x2 = x.chunk(2, dim=-1)               # 各 (B,nh,T,hd/2)
-    rotated = torch.cat([-x2, x1], dim=-1)    # (B,nh,T,hd)
+    """x: (B, H, T, D)；cos/sin: (T, D)。"""
+    cos = cos.unsqueeze(0).unsqueeze(0).to(x.dtype)
+    sin = sin.unsqueeze(0).unsqueeze(0).to(x.dtype)
+    x1, x2 = x.chunk(2, dim=-1)
+    rotated = torch.cat([-x2, x1], dim=-1)
     return x * cos + rotated * sin
-        
-class CausalSelfAttention(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        assert config.n_embd % config.n_head == 0
-        # key, query, value projections for all heads, but in a batch
-        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=config.bias)
-        # output projection
-        self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
-        # regularization (reg)
-        self.attn_dropout = nn.Dropout(config.dropout)
-        self.resid_dropout = nn.Dropout(config.dropout)
-        self.n_head = config.n_head
-        self.n_embd = config.n_embd
-        self.dropout = config.dropout
-        
-        self.head_dim = config.n_embd // config.n_head
-        self.rope_base = getattr(config, "rope_base", 10000.0)
-       
-        self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
-        if not self.flash:
-            print("warning：没有采用 Flash Attention ")
-            self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
-                                        .view(1, 1, config.block_size, config.block_size))
-    def forward(self, x):
-        B, T, C = x.size() # 批次大小、序列长度、嵌入维度 (n_embd)
-        q, k, v  = self.c_attn(x).split(self.n_embd, dim=2)
-        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
-        cos, sin = build_rope_cache(T, self.head_dim, x.device, self.rope_base)
-        q = apply_rope(q, cos, sin)
-        k = apply_rope(k, cos, sin)
-        if self.flash:
-            y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=self.dropout if self.training else 0, is_causal=True)
-        else:
-            # 手动实现
-            att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-            att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
-            att = F.softmax(att, dim=-1)
-            att = self.attn_dropout(att)
-            y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
-        y = y.transpose(1, 2).contiguous().view(B, T, C) # 将所有头部输出并排重新组合在一起
-        # output projection
-        y = self.resid_dropout(self.c_proj(y))
-        return y
 
-class MLP(nn.Module):
+
+class FullAttention(nn.Module):
+    """GQA + QK norm（RoPE 前，按 head_dim 做 RMSNorm）+ RoPE + SDPA。"""
     def __init__(self, config):
         super().__init__()
-        self.c_fc    = nn.Linear(config.n_embd, 4 * config.n_embd, bias=config.bias)
-        self.gelu    = nn.GELU()  # relu().sqrt()
-        self.c_proj  = nn.Linear(4 * config.n_embd, config.n_embd, bias=config.bias)
-        self.dropout = nn.Dropout(config.dropout)
+        self.n_head = config.n_head
+        self.n_kv_head = config.n_kv_head
+        self.head_dim = config.head_dim
+        self.n_rep = self.n_head // self.n_kv_head
+        self.dropout = config.dropout
+        self.q_proj = nn.Linear(config.n_embd, self.n_head * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.n_head * self.head_dim, config.n_embd, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+
+    def forward(self, x, cos, sin, pos_offset=0, cache=None, use_cache=False):
+        B, T, _ = x.shape
+        q = self.q_proj(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        q = apply_rope(q, cos[pos_offset:pos_offset + T], sin[pos_offset:pos_offset + T])
+        k = apply_rope(k, cos[pos_offset:pos_offset + T], sin[pos_offset:pos_offset + T])
+        if cache is not None:
+            assert T == 1, "带 cache 时一次只喂 1 个 token"
+            k_all = torch.cat([cache[0], k], dim=2)
+            v_all = torch.cat([cache[1], v], dim=2)
+        else:
+            k_all, v_all = k, v
+        if self.n_rep > 1:
+            k_att = k_all.repeat_interleave(self.n_rep, dim=1)
+            v_att = v_all.repeat_interleave(self.n_rep, dim=1)
+        else:
+            k_att, v_att = k_all, v_all
+        y = F.scaled_dot_product_attention(
+            q, k_att, v_att,
+            dropout_p=self.dropout if self.training else 0.0,
+            is_causal=(cache is None),
+        )
+        y = y.transpose(1, 2).contiguous().view(B, T, self.n_head * self.head_dim)
+        y = self.o_proj(y)
+        return y, ((k_all, v_all) if use_cache else None)
+
+
+def _linear_chunk(q, k, v, decay, chunk_size):
+    """chunkwise 因果线性注意力（q,k 已是 ELU+1 特征，FP32 累加，带分母归一化）。
+
+    递推定义：S_t = decay_t * S_{t-1} + k_t v_t^T, z_t = decay_t * z_{t-1} + k_t
+              o_t = (q_t S_t) / (q_t · z_t + eps)
+    q/k/v: (B,H,T,D) float32；decay: (B,H,T) in (0,1]。返回 out, (S, z)。
+    """
+    B, H, T, D = q.shape
+    log_d = torch.log(decay.clamp(min=1e-4))
+    S = torch.zeros(B, H, D, D, dtype=torch.float32, device=q.device)
+    z = torch.zeros(B, H, D, dtype=torch.float32, device=q.device)
+    out = torch.empty_like(v)
+    for start in range(0, T, chunk_size):
+        end = min(start + chunk_size, T)
+        C = end - start
+        qc = q[:, :, start:end]
+        kc = k[:, :, start:end]
+        vc = v[:, :, start:end]
+        Dcum = torch.cumsum(log_d[:, :, start:end], dim=-1)       # (B,H,C) <= 0
+        idx = torch.arange(C, device=q.device)
+        causal = idx.unsqueeze(1) >= idx.unsqueeze(0)              # (C,C) 行 i 列 j，i >= j 时可见
+        attn = torch.matmul(qc, kc.transpose(-1, -2))              # (B,H,C,C)
+        diff = Dcum.unsqueeze(-1) - Dcum.unsqueeze(-2)             # (B,H,C,C)
+        weights = attn * torch.exp(diff.masked_fill(~causal, -float("inf"))) * causal
+        intra_num = torch.matmul(weights, vc)                      # (B,H,C,D)
+        scale = torch.exp(Dcum).unsqueeze(-1)                      # (B,H,C,1)
+        cross_num = torch.matmul(qc, S) * scale                    # (B,H,C,D)
+        cross_den = torch.matmul(qc, z.unsqueeze(-1)).squeeze(-1) * torch.exp(Dcum)
+        den = weights.sum(dim=-1) + cross_den
+        out[:, :, start:end] = (intra_num + cross_num) / den.clamp(min=1e-6).unsqueeze(-1)
+        last = Dcum[:, :, -1]                                      # (B,H)
+        w = torch.exp(Dcum[:, :, -1:] - Dcum)                      # (B,H,C)
+        k_w = kc * w.unsqueeze(-1)
+        S = S * torch.exp(last).unsqueeze(-1).unsqueeze(-1) + torch.matmul(k_w.transpose(-1, -2), vc)
+        z = z * torch.exp(last).unsqueeze(-1) + k_w.sum(dim=-2)
+    return out, (S, z)
+
+
+def _linear_step(q, k, v, decay, state):
+    """单 token 递推（生成时用），q/k/v: (B,H,1,D) fp32，decay: (B,H,1)。"""
+    S, z = state
+    ks = k.squeeze(2)          # (B,H,D)
+    vs = v.squeeze(2)
+    qs = q.squeeze(2)
+    S = S * decay.unsqueeze(-1) + ks.unsqueeze(-1) * vs.unsqueeze(-2)   # (B,H,D,D)
+    z = z * decay + ks
+    num = torch.matmul(qs.unsqueeze(2), S).squeeze(2)
+    den = (qs * z).sum(dim=-1, keepdim=True).clamp(min=1e-6)
+    return (num / den).unsqueeze(2), (S, z)
+
+
+class ChunkLinearAttention(nn.Module):
+    """带逐位置衰减门（per-head sigmoid）的线性注意力；chunkwise 训练，单 token 递推生成。"""
+    def __init__(self, config):
+        super().__init__()
+        self.n_head = config.n_head
+        self.n_kv_head = config.n_kv_head
+        self.head_dim = config.head_dim
+        self.n_rep = self.n_head // self.n_kv_head
+        self.chunk_size = config.linear_chunk_size
+        self.q_proj = nn.Linear(config.n_embd, self.n_head * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.n_head * self.head_dim, config.n_embd, bias=False)
+        self.gate_proj = nn.Linear(config.n_embd, self.n_head, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+
+    def forward(self, x, cache=None, use_cache=False):
+        B, T, _ = x.shape
+        q = self.q_proj(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+        if self.n_rep > 1:
+            k = k.repeat_interleave(self.n_rep, dim=1)
+            v = v.repeat_interleave(self.n_rep, dim=1)
+        # 线性注意力的特征计算和状态累加统一 FP32
+        with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16, enabled=False):
+            q = F.elu(self.q_norm(q).float()) + 1.0
+            k = F.elu(self.k_norm(k).float()) + 1.0
+            v = v.float()
+            decay = torch.sigmoid(self.gate_proj(x.float()).float()).transpose(1, 2)   # (B,H,T)
+            if cache is not None and T == 1:
+                o, new_cache = _linear_step(q, k, v, decay[:, :, -1:], cache)
+            else:
+                o, state = _linear_chunk(q, k, v, decay, self.chunk_size)
+                new_cache = state if use_cache else None
+        o = o.transpose(1, 2).contiguous().view(B, T, self.n_head * self.head_dim)
+        return self.o_proj(o.to(x.dtype)), new_cache
+
+
+class SwiGLU(nn.Module):
+    """单路 SwiGLU（共享专家用）。"""
+    def __init__(self, d, hidden):
+        super().__init__()
+        self.w_gate = nn.Linear(d, hidden, bias=False)
+        self.w_up = nn.Linear(d, hidden, bias=False)
+        self.w_down = nn.Linear(hidden, d, bias=False)
+
     def forward(self, x):
-        x = self.c_fc(x)
-        x = self.gelu(x)
-        x = self.c_proj(x)
-        x = self.dropout(x)
-        return x
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class MoE(nn.Module):
+    """32 路由专家 top-2 + 1 共享专家；容量因子 1.25；路由器 FP32；返回 aux/z-loss 与监控指标。"""
+    def __init__(self, config):
+        super().__init__()
+        self.E = config.n_experts
+        self.top_k = config.top_k
+        self.d = config.n_embd
+        self.h = config.expert_dim
+        self.capacity_factor = config.capacity_factor
+        self.min_capacity = config.min_capacity
+        # 路由器参数单独存成 Parameter，前向关 autocast 用 FP32 算
+        self.router = nn.Parameter(torch.empty(self.d, self.E))
+        # 专家权重堆叠成 (E, d, h)/(E, h, d)，前向用 bmm 批量计算（pad 到固定容量）
+        self.w_gate = nn.Parameter(torch.empty(self.E, self.d, self.h))
+        self.w_up = nn.Parameter(torch.empty(self.E, self.d, self.h))
+        self.w_down = nn.Parameter(torch.empty(self.E, self.h, self.d))
+        nn.init.normal_(self.router, mean=0.0, std=0.02)
+        nn.init.normal_(self.w_gate, mean=0.0, std=0.02)
+        nn.init.normal_(self.w_up, mean=0.0, std=0.02)
+        nn.init.normal_(self.w_down, mean=0.0, std=0.02)
+        self.shared = SwiGLU(self.d, config.expert_dim) if config.n_shared_experts > 0 else None
+
+    def forward(self, x):
+        B, T, d = x.shape
+        N = B * T
+        xf = x.reshape(N, d)
+        # 路由器：FP32 计算 logits / softmax / 两个辅助 loss
+        with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16, enabled=False):
+            logits = torch.matmul(xf.float(), self.router.float())    # (N, E) fp32
+            probs = torch.softmax(logits, dim=-1)
+            topk_p, topk_idx = torch.topk(probs, self.top_k, dim=-1)  # (N, k)
+            topk_p = topk_p / topk_p.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+            M = N * self.top_k
+            flat_expert = topk_idx.reshape(-1)
+            counts = torch.zeros(self.E, device=x.device, dtype=torch.float32)
+            counts.scatter_add_(0, flat_expert, torch.ones(M, device=x.device, dtype=torch.float32))
+            # Switch 式负载均衡 loss：alpha * E * sum(f_i * P_i)；z-loss 压路由 logits 量级
+            f = counts / float(M)
+            P = probs.mean(dim=0)
+            aux_loss = float(self.E) * (f * P).sum()
+            z_loss = (torch.logsumexp(logits, dim=-1) ** 2).mean()
+            load_ratio = counts.max() / (counts.mean() + 1e-6)
+        # 按专家排序、截断到容量
+        flat_token = torch.arange(N, device=x.device).unsqueeze(1).expand(N, self.top_k).reshape(-1)
+        flat_weight = topk_p.reshape(-1)
+        order = torch.argsort(flat_expert)
+        sorted_expert = flat_expert[order]
+        sorted_token = flat_token[order]
+        sorted_weight = flat_weight[order]
+        counts_long = torch.zeros(self.E, dtype=torch.long, device=x.device)
+        counts_long.scatter_add_(0, sorted_expert, torch.ones(M, dtype=torch.long, device=x.device))
+        offsets = torch.cumsum(counts_long, dim=0) - counts_long
+        rank_in_expert = torch.arange(M, device=x.device) - offsets[sorted_expert]
+        capacity = max(int(math.ceil(N * self.top_k / self.E * self.capacity_factor)), self.min_capacity)
+        keep = rank_in_expert < capacity
+        keep_pos = torch.nonzero(keep, as_tuple=False).squeeze(-1)
+        e_idx = sorted_expert[keep_pos]
+        r_idx = rank_in_expert[keep_pos]
+        t_idx = sorted_token[keep_pos]
+        w_sel = sorted_weight[keep_pos]
+        drop_rate = 1.0 - float(keep_pos.numel()) / float(M)
+        pad_tokens = torch.zeros(self.E, capacity, dtype=torch.long, device=x.device)
+        pad_weights = torch.zeros(self.E, capacity, dtype=torch.float32, device=x.device)
+        pad_tokens[e_idx, r_idx] = t_idx
+        pad_weights[e_idx, r_idx] = w_sel
+        # 批量专家计算：(E, cap, d) @ (E, d, h)
+        x_pad = xf[pad_tokens]                                     # (E, cap, d)
+        h_gate = torch.bmm(x_pad, self.w_gate)                     # (E, cap, h)
+        h_up = torch.bmm(x_pad, self.w_up)
+        h = F.silu(h_gate) * h_up
+        y = torch.bmm(h, self.w_down)                              # (E, cap, d)
+        y_keep = y[e_idx, r_idx].float() * pad_weights[e_idx, r_idx].unsqueeze(-1)
+        out = torch.zeros(N, d, dtype=torch.float32, device=x.device)
+        out.index_add_(0, t_idx, y_keep)
+        if self.shared is not None:
+            out = out + self.shared(xf).float()
+        return out.to(x.dtype).view(B, T, d), aux_loss, z_loss, load_ratio, drop_rate
+
 
 class Block(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, layer_idx):
         super().__init__()
-        self.ln_1 = LayerNorm(config.n_embd, bias=config.bias)
-        self.attn = CausalSelfAttention(config)
-        self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
-        self.mlp = MLP(config)
-    def forward(self, x):
-        x = x + self.attn(self.ln_1(x))
-        x = x + self.mlp(self.ln_2(x))
-        return x
+        # 每 attn_full_every 层放 1 层全注意力，其余为线性注意力（默认 6 全 + 18 线性）
+        self.attn_type = "full" if (layer_idx + 1) % config.attn_full_every == 0 else "linear"
+        self.norm_1 = RMSNorm(config.n_embd)
+        self.attn = FullAttention(config) if self.attn_type == "full" else ChunkLinearAttention(config)
+        self.norm_2 = RMSNorm(config.n_embd)
+        self.moe = MoE(config)
+        self.drop = nn.Dropout(config.dropout) if config.dropout > 0 else nn.Identity()
+
+    def forward(self, x, cos=None, sin=None, pos_offset=0, cache=None, use_cache=False):
+        if self.attn_type == "full":
+            a, new_cache = self.attn(self.norm_1(x), cos, sin, pos_offset, cache, use_cache)
+        else:
+            a, new_cache = self.attn(self.norm_1(x), cache, use_cache)
+        x = x + self.drop(a)
+        m, aux, zl, load, drop = self.moe(self.norm_2(x))
+        x = x + self.drop(m)
+        return x, (aux, zl, load, drop), new_cache
+
 
 class AdelieConfig:
-    def __init__(self):
+    def __init__(self, **overrides):
+        self.block_size = 8192            # 8k 上下文（后续扩展 32k/128k）
+        self.vocab_size = 151936
+        self.n_layers = 24
+        self.n_head = 16
+        self.n_kv_head = 4                # GQA：16 个 query 头共享 4 组 kv 头
+        self.n_embd = 1024
+        self.head_dim = self.n_embd // self.n_head
 
-        self.block_size=16384  # 1024,4096 	结构允许的最大序列长度
-        self.vocab_size=151936 # 50257
-        self.n_layers=48
-        self.n_head=24
-        self.n_embd=768
-        
-        self.total_batch_size = 524288 # 2**19, ~0.5M, 梯度累计，(每步全局token数)
-        self.B = 8 # micro batch size 5090设置B=16以上会显存不足
-        self.T = 1024 # 训练时处理tokens长度，模型上下文
-        self.dropout=0.0
-        self.bias=False # GPT-2论文 层归一化层没有偏置
+        # MoE（定稿见 note.ipynb）
+        self.n_experts = 32
+        self.top_k = 2
+        self.n_shared_experts = 1
+        self.expert_dim = 1024            # 每专家中间维度（SwiGLU）；想更贴近 3.0B 可用 1088
+        self.capacity_factor = 1.25
+        self.min_capacity = 8
+        self.aux_loss_alpha = 0.01
+        self.z_loss_beta = 0.001
 
-        # Train
-        self.max_steps = 19073     # 总训练步数
-        self.max_lr = 6e-4          # 峰值学习率（GPT-2 级别常用 3e-4 ~ 6e-4）
-        self.min_lr = self.max_lr/10      # 最小学习率（通常 = max_lr / 10）
-        self.warmup_steps = 700      # 预热步数
-        
+        # 注意力混搭
+        self.attn_full_every = 4          # 每 4 层 1 层全注意力
+        self.linear_chunk_size = 128
+        self.rope_base = 10000.0
+
+        # 训练配置
+        self.untied_embedding = True      # 输入 embedding 与 lm_head 不共享
+        self.total_batch_size = 1 << 20   # 每步全局 token 数 ~1M（60B 数据 ≈ 57220 步）
+        self.B = 1                        # micro batch
+        self.T = 8192                     # 训练序列长度（必须 <= block_size）
+        self.dropout = 0.0
+        self.bias = False
+        self.max_steps = 57220            # 57220 * 1M ≈ 60B tokens
+        self.max_lr = 3e-4
+        self.min_lr = 3e-5
+        self.warmup_steps = 500
+        for k, v in overrides.items():
+            if not hasattr(self, k):
+                raise AttributeError(f"未知配置项: {k}")
+            setattr(self, k, v)
+        self.head_dim = self.n_embd // self.n_head
+
     def __repr__(self):
         args = ", ".join(f"{k}={v}" for k, v in self.__dict__.items())
         return f"{self.__class__.__name__}({args})"
 
 
 class Adelie(nn.Module):
-    def __init__(self,config):
+    def __init__(self, config):
         super().__init__()
-        self.config=config
-        self.lm_head=nn.Linear(config.n_embd,config.vocab_size,bias=False)
-        self.transformer=nn.ModuleDict(dict(
-            wte=nn.Embedding(config.vocab_size,config.n_embd),
-            h=nn.ModuleList([Block(config) for _ in range(config.n_layers)]),
-            ln_f=LayerNorm(config.n_embd,config.bias)
-        ))
-        self.lm_head.weight=self.transformer.wte.weight
-        self.apply(self.__init__weights)
-    # 使用nn.init 权重初始化，大致符合高斯分布, std=1/sqrt(n_embd) 大概是0.02
-    def __init__weights(self,module): 
-        std=0.02
-        # 残差缩放
-        if getattr(module, "scale_flag", False):
-            std*=(2*self.config.n_layers)**(-0.5)
-        if isinstance(module,nn.Linear):
-            nn.init.normal_(module.weight,mean=0,std=std)
+        self.config = config
+        self.tok_emb = nn.Embedding(config.vocab_size, config.n_embd)
+        self.blocks = nn.ModuleList([Block(config, i) for i in range(config.n_layers)])
+        self.norm_f = RMSNorm(config.n_embd)
+        self.rope = RoPECache(config.block_size, config.head_dim, base=config.rope_base)
+        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+        self.apply(self._init_weights)
+        # 残差输出投影按 1/sqrt(2*n_layers) 缩放；专家/共享专家/路由器已在各自模块初始化
+        scale = (2 * config.n_layers) ** -0.5
+        for block in self.blocks:
+            if block.attn_type == "full":
+                nn.init.normal_(block.attn.o_proj.weight, mean=0.0, std=0.02 * scale)
+            else:
+                nn.init.normal_(block.attn.o_proj.weight, mean=0.0, std=0.02 * scale)
+            nn.init.normal_(block.moe.w_down, mean=0.0, std=0.02 * scale)
+            if block.moe.shared is not None:
+                nn.init.normal_(block.moe.shared.w_down.weight, mean=0.0, std=0.02 * scale)
+        # 3D 专家参数不受 apply（只处理 Linear/Embedding）影响，这里重新按 std 0.02 初始化
+        for block in self.blocks:
+            nn.init.normal_(block.moe.router, 0.0, 0.02)
+            nn.init.normal_(block.moe.w_gate, 0.0, 0.02)
+            nn.init.normal_(block.moe.w_up, 0.0, 0.02)
+
+    @staticmethod
+    def _init_weights(module):
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
             if module.bias is not None:
                 nn.init.zeros_(module.bias)
-        if isinstance(module,nn.Embedding):
-            nn.init.normal_(module.weight,mean=0,std=std)
-    def forward(self,idx,target=None):
-        B,T=idx.shape
-        assert T<= self.config.block_size,f'connot forward sequence of length {T}'
-        x=self.transformer.wte(idx)
-        for block in self.transformer.h:
-            x=block(x)
-        x=self.transformer.ln_f(x)
-        logits=self.lm_head(x)
-        loss=None
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+    def _forward_hidden(self, idx, past=None, use_cache=False, pos_offset=0):
+        B, T = idx.shape
+        assert pos_offset + T <= self.config.block_size, \
+            f"序列长度超出 block_size: {pos_offset}+{T} > {self.config.block_size}"
+        x = self.tok_emb(idx)
+        cos = self.rope.cos
+        sin = self.rope.sin
+        auxs, zls, loads, drops = [], [], [], []
+        new_past = [] if use_cache else None
+        for i, block in enumerate(self.blocks):
+            layer_cache = past[i] if past is not None else None
+            x, (aux, zl, load, drop), c = block(
+                x, cos, sin, pos_offset=pos_offset, cache=layer_cache, use_cache=use_cache)
+            auxs.append(aux); zls.append(zl); loads.append(load); drops.append(drop)
+            if use_cache:
+                new_past.append(c)
+        aux_mean = torch.stack([a.float() for a in auxs]).mean()
+        z_mean = torch.stack([z.detach().float() if not z.requires_grad else z.float() for z in zls]).mean()
+        stats = {
+            "aux_loss": aux_mean.detach(),
+            "z_loss": z_mean.detach(),
+            "load_ratio": torch.stack([l.float() if torch.is_tensor(l) else torch.tensor(float(l), device=x.device) for l in loads]).mean().detach(),
+            "drop_rate": float(sum(drops) / len(drops)),
+        }
+        return x, new_past, aux_mean, z_mean, stats
+
+    def forward(self, idx, target=None, return_aux=False):
+        """训练/评测前向：返回 (logits, loss[, ce_loss, aux_loss, z_loss, stats])。
+        loss = ce + aux_loss_alpha * aux_mean + z_loss_beta * z_mean（已含两个 MoE 辅助 loss）。"""
+        h, _, aux_mean, z_mean, stats = self._forward_hidden(idx)
+        logits = self.lm_head(self.norm_f(h))
+        loss = None
+        ce = None
         if target is not None:
-            loss=F.cross_entropy(logits.view(-1,logits.size(-1)),target.view(-1))
-        return logits,loss # (B,T,vocab_size) 
-    
+            ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), target.reshape(-1))
+            loss = ce + self.config.aux_loss_alpha * aux_mean + self.config.z_loss_beta * z_mean
+        if return_aux:
+            return logits, loss, ce, aux_mean, z_mean, stats
+        return logits, loss
+
+    def forward_infer(self, idx, past=None, pos_offset=0, use_cache=True):
+        """推理前向：返回 (logits, new_past)。past 为每层的 cache（全注意力为 k/v，线性注意力为 S/z）。"""
+        h, new_past, _, _, _ = self._forward_hidden(idx, past=past, use_cache=use_cache, pos_offset=pos_offset)
+        logits = self.lm_head(self.norm_f(h))
+        return logits, new_past
+
+    @torch.inference_mode()
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, stop_id=None):
+        """带 KV cache / 线性注意力递推 state 的生成；temperature <= 0 时贪心解码。"""
+        self.eval()
+        if not isinstance(idx, torch.Tensor):
+            idx = torch.tensor(idx, dtype=torch.long)
+        idx = idx.to(next(self.parameters()).device)
+        max_total = self.config.block_size
+        max_prompt = max(1, max_total - max_new_tokens)
+        if idx.size(1) > max_prompt:
+            idx = idx[:, -max_prompt:]
+        logits, past = self.forward_infer(idx, past=None, pos_offset=0, use_cache=True)
+        out = idx
+        pos = idx.size(1)
+        for step in range(max_new_tokens):
+            step_logits = logits[:, -1, :]
+            if temperature is not None and temperature > 0:
+                step_logits = step_logits / temperature
+                if top_k is not None:
+                    v, _ = torch.topk(step_logits, min(top_k, step_logits.size(-1)))
+                    step_logits[step_logits < v[:, [-1]]] = -float("inf")
+                probs = F.softmax(step_logits, dim=-1)
+                nxt = torch.multinomial(probs, num_samples=1)
+            else:
+                nxt = step_logits.argmax(dim=-1, keepdim=True)
+            out = torch.cat([out, nxt], dim=1)
+            if stop_id is not None and int(nxt.item()) == stop_id:
+                break
+            if out.size(1) >= max_total or step == max_new_tokens - 1:
+                break
+            logits, past = self.forward_infer(nxt, past=past, pos_offset=pos, use_cache=True)
+            pos += 1
+        return out
+
     def setup_optimizers(self, weight_decay, learning_rate, device, log=True):
-        # start with all of the candidate parameters (that require grad)
-        param_dict = {pn: p for pn, p in self.named_parameters()}
-        param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
-        # create optim groups. Any parameters that is 2D will be weight decayed, otherwise no.
-        # i.e. all weight tensors in matmuls + embeddings decay, all biases and layernorms don't.
-        decay_params = [p for n, p in param_dict.items() if p.dim() >= 2]
-        nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
+        """按权重维度分 decay / no-decay 两组；兼容 FSDP2（对 DTensor 参数也能用 named_parameters）。"""
+        param_dict = {pn: p for pn, p in self.named_parameters() if p.requires_grad}
+        decay_params = [p for _, p in param_dict.items() if p.dim() >= 2]
+        nodecay_params = [p for _, p in param_dict.items() if p.dim() < 2]
+        if log:
+            print(f"num decayed parameter tensors: {len(decay_params)}, with {sum(p.numel() for p in decay_params):,} parameters")
+            print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {sum(p.numel() for p in nodecay_params):,} parameters")
         optim_groups = [
-            {'params': decay_params, 'weight_decay': weight_decay},
-            {'params': nodecay_params, 'weight_decay': 0.0}
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": nodecay_params, "weight_decay": 0.0},
         ]
-        num_decay_params = sum(p.numel() for p in decay_params)
-        num_nodecay_params = sum(p.numel() for p in nodecay_params)
-        if log: # 是否是ddp模式
-            print(f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters")
-            print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters")
-        # Create AdamW optimizer and use the fused version if step is available
-        fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
-        use_fused = fused_available and 'cuda' in device
+        fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
+        use_fused = fused_available and "cuda" in device
         if log:
             print(f"using fused AdamW: {use_fused}")
-        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
-        return optimizer
+        return torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
 
-    def get_lr(self,step):
-        warmup_steps=self.config.warmup_steps
-        max_steps=self.config.max_steps
-        min_lr=self.config.min_lr
-        max_lr=self.config.max_lr
-        # 1) warmup 阶段：线性从 0 升到 max_lr
+    def get_lr(self, step):
+        warmup_steps = self.config.warmup_steps
+        max_steps = self.config.max_steps
+        min_lr = self.config.min_lr
+        max_lr = self.config.max_lr
         if step < warmup_steps:
             return max_lr * (step + 1) / warmup_steps
-        # 2) 超过 max_steps 后保持 min_lr
         if step >= max_steps:
             return min_lr
-        # 3) cosine decay：从 max_lr 平滑降到 min_lr
         decay_ratio = (step - warmup_steps) / (max_steps - warmup_steps)
         assert 0 <= decay_ratio <= 1
         coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
         return min_lr + coeff * (max_lr - min_lr)
 
-    @torch.inference_mode()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
-        """
-        idx (batch,sentence)
-        """
-        self.eval()
-        if not isinstance(idx, torch.Tensor):
-            idx = torch.tensor(idx, dtype=torch.long)
-        idx = idx.to(next(self.parameters()).device)
-        max_len = self.config.T                  # 训练长度，模型能看到的长度，要增大！
-        for _ in range(max_new_tokens):
-            idx_cond = idx if idx.size(1) <= max_len else idx[:, -max_len:]
-            logits, _ = self(idx_cond)     # (batch_size, T, vocab_size)
-            logits = logits[:, -1, :] / temperature
-            if top_k is not None:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = -float('Inf')
-            probs = F.softmax(logits, dim=-1)
-            idx_next = torch.multinomial(probs, num_samples=1)
-            idx = torch.cat((idx, idx_next), dim=1)
-        return idx
+
+def count_parameters(model):
+    """返回 (total, active)：active 不含输入 embedding 查表，路由专家只算 top_k/E。"""
+    cfg = model.config
+    total = sum(p.numel() for p in model.parameters())
+    experts_total = sum(b.moe.w_gate.numel() + b.moe.w_up.numel() + b.moe.w_down.numel()
+                        for b in model.blocks)
+    active_experts = experts_total * cfg.top_k / cfg.n_experts
+    embed = model.tok_emb.weight.numel()
+    active = total - embed - experts_total + active_experts
+    return int(total), int(active)
 
 
-# 训练区 
+# ===== 训练区 =====
 
 def pick_device(requested=None):
     """选设备：命令给了 --device 就用它（先检查该设备是否可用），
-    没给就自动检查：NPU → CUDA → MPS → CPU。
-    支持 npu / npu:0 / cuda / cuda:0 / mps / cpu。"""
+    没给就自动检查：NPU → CUDA → MPS → CPU。"""
     if requested:
         dev = requested.strip().lower()
         name, _, idx = dev.partition(":")
@@ -326,7 +596,6 @@ def pick_device(requested=None):
         if name == "cpu":
             return "cpu"
         raise SystemExit(f"不认识的设备: --device {requested}（支持 npu[:n] / cuda[:n] / mps / cpu）")
-    # 命令里没给 --device：自动检查
     if torch_npu is not None and torch.npu.is_available():
         torch.npu.set_device(0)
         return "npu:0"
@@ -338,195 +607,323 @@ def pick_device(requested=None):
 
 
 def setup_distributed(requested=None):
-    """只在这里读 torchrun 注入的环境变量、选设备、初始化通信组。
-    返回 (device, ddp, rank, local_rank, world_size, master_process)。"""
-    ddp = int(os.environ.get('RANK', -1)) != -1  # torchrun 启动时会自动注入 RANK, LOCAL_RANK, WORLD_SIZE
+    """读 torchrun 注入的环境变量、选设备、初始化通信组。
+    返回 (device, dist_enabled, rank, local_rank, world_size, master_process)。"""
+    ddp = int(os.environ.get("RANK", -1)) != -1
     if ddp:
-        # 多卡时 --device 只写类型（npu / cuda），卡号由 LOCAL_RANK 决定
         base = requested.strip().lower().split(":")[0] if requested else "npu"
-        rank = int(os.environ['RANK'])
-        local_rank = int(os.environ['LOCAL_RANK'])
-        world_size = int(os.environ['WORLD_SIZE'])
+        rank = int(os.environ["RANK"])
+        local_rank = int(os.environ["LOCAL_RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
         if base == "npu":
-            assert torch_npu is not None and torch.npu.is_available(), "DDP requires NPU (torch_npu)"
-            device = f'npu:{local_rank}'
+            assert torch_npu is not None and torch.npu.is_available(), "多卡需要 NPU (torch_npu)"
+            device = f"npu:{local_rank}"
             torch.npu.set_device(device)
-            dist.init_process_group(backend='hccl')   # 昇腾多卡通信后端
+            dist.init_process_group(backend="hccl")
         elif base == "cuda":
-            assert torch.cuda.is_available(), "DDP requires CUDA"
-            device = f'cuda:{local_rank}'
+            assert torch.cuda.is_available(), "多卡需要 CUDA"
+            device = f"cuda:{local_rank}"
             torch.cuda.set_device(device)
-            dist.init_process_group(backend='nccl')
+            dist.init_process_group(backend="nccl")
+        elif base == "cpu":
+            device = "cpu"   # 本地调试 FSDP 用：torchrun --nproc_per_node=2 ... --device cpu
+            dist.init_process_group(backend="gloo")
         else:
-            raise SystemExit(f"torchrun 多卡只能用 npu 或 cuda，收到 --device {requested}")
+            raise SystemExit(f"torchrun 多卡支持 npu / cuda / cpu(调试)，收到 --device {requested}")
         return device, True, rank, local_rank, world_size, rank == 0
     device = pick_device(requested)
     print(f"use device:{device}")
     return device, False, 0, 0, 1, True
 
 
+def wrap_fsdp(model, device, world_size, shard_size=2, master_process=True):
+    """FSDP2：每 Block 单独 fully_shard（all-gather 与计算重叠），再包整模型。
+    shard_size 是分片组大小（2 卡）；world_size > shard_size 时用 2D mesh = (replicate, shard)。
+    权重保持 FP32 存储、前向用 autocast BF16（路由器/QK norm 等需要 FP32 的地方不受影响）。"""
+    if world_size <= 1:
+        return model
+    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.device_mesh import init_device_mesh
+    shard = min(shard_size, world_size)
+    device_type = device.split(":")[0]
+    if shard == world_size:
+        mesh = init_device_mesh(device_type, (world_size,), mesh_dim_names=("shard",))
+    else:
+        mesh = init_device_mesh(device_type, (world_size // shard, shard),
+                                mesh_dim_names=("replicate", "shard"))
+    for block in model.blocks:
+        fully_shard(block, mesh=mesh)
+    fully_shard(model, mesh=mesh)
+    if master_process:
+        print(f"FSDP2 已启用：world_size={world_size}, shard={shard}, "
+              f"mesh={tuple(mesh.shape)} names={mesh.mesh_dim_names}")
+    return model
+
+
+def save_checkpoint(path, model, optim, step, tokens_seen, loss, use_fsdp, master_process):
+    if use_fsdp:
+        if os.path.exists(path) and not os.path.isdir(path):
+            raise SystemExit(f"{path} 是单进程 ckpt 文件；FSDP 多卡保存需要目录路径，请换 --resume 路径")
+        # FSDP2 + DTensor：用 DCP 分布式保存（每卡只写自己的分片，不把 3B 优化器状态聚到 rank0）
+        from torch.distributed.checkpoint import save as dcp_save
+        from torch.distributed.checkpoint.state_dict import (
+            get_model_state_dict, get_optimizer_state_dict, StateDictOptions)
+        opts = StateDictOptions(cpu_offload=True)
+        state = {
+            "model": get_model_state_dict(model, options=opts),
+            "optimizer": get_optimizer_state_dict(model, optim, options=opts),
+        }
+        os.makedirs(path, exist_ok=True)
+        dcp_save(state, checkpoint_id=path)
+        if master_process:
+            meta_tmp = os.path.join(path, "meta.json.tmp")
+            with open(meta_tmp, "w", encoding="utf-8") as f:
+                json.dump({"step": step, "total_tokens": tokens_seen, "loss": float(loss)}, f)
+            os.replace(meta_tmp, os.path.join(path, "meta.json"))
+        # 等 rank0 写完 meta.json 再继续（训练结束时会 destroy_process_group）
+        dist.barrier()
+    elif master_process:
+        tmp = path + ".tmp"
+        torch.save({"step": step, "total_tokens": tokens_seen,
+                    "model": model.state_dict(), "optimizer": optim.state_dict(),
+                    "loss": float(loss)}, tmp)
+        os.replace(tmp, path)
+
+
+def load_checkpoint(path, model, optim, use_fsdp, master_process):
+    """找到 checkpoint 就加载，返回 (start_step, tokens_seen)，否则 (0, 0)。"""
+    if use_fsdp:
+        if os.path.exists(path) and not os.path.isdir(path):
+            raise SystemExit(f"{path} 是单进程 ckpt 文件；FSDP 多卡续训需要 DCP 目录，请换 --resume 路径")
+        if not os.path.isdir(path):
+            return 0, 0
+        from torch.distributed.checkpoint import load as dcp_load
+        from torch.distributed.checkpoint.state_dict import (
+            get_model_state_dict, get_optimizer_state_dict,
+            set_model_state_dict, set_optimizer_state_dict, StateDictOptions)
+        opts = StateDictOptions(cpu_offload=True)
+        state = {
+            "model": get_model_state_dict(model, options=opts),
+            "optimizer": get_optimizer_state_dict(model, optim, options=opts),
+        }
+        dcp_load(state, checkpoint_id=path)
+        set_model_state_dict(model, state["model"])
+        set_optimizer_state_dict(model, optim, optim_state_dict=state["optimizer"])
+        meta_path = os.path.join(path, "meta.json")
+        if os.path.exists(meta_path):
+            with open(meta_path, encoding="utf-8") as f:
+                meta = json.load(f)
+            step = int(meta.get("step", 0)) + 1
+            tokens = int(meta.get("total_tokens", step * model.config.total_batch_size))
+            if master_process:
+                print(f"FSDP 续训：{path} step={meta.get('step')} loss={meta.get('loss'):.4f} "
+                      f"tokens={tokens/1e9:.3f}B -> 从第 {step} 步开始")
+            return step, tokens
+        return 0, 0
+    # 单进程普通 checkpoint
+    if not os.path.exists(path):
+        return 0, 0
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    model.load_state_dict(ckpt["model"])
+    if "optimizer" in ckpt and "step" in ckpt:
+        optim.load_state_dict(ckpt["optimizer"])
+        step = int(ckpt["step"]) + 1
+        tokens = int(ckpt.get("total_tokens", step * model.config.total_batch_size))
+        if master_process:
+            print(f"续训：{path} step={ckpt['step']} loss={ckpt.get('loss', float('nan')):.4f} "
+                  f"tokens={tokens/1e9:.3f}B -> 从第 {step} 步开始")
+        return step, tokens
+    if master_process:
+        print(f"加载权重 {path}（无 optimizer/step，从头计数）")
+    return 0, 0
+
+
 @torch.no_grad()
-def estimate_loss(model, val_loader, device, ddp, world_size, eval_iters=20):
+def estimate_loss(model, val_loader, device, dist_enabled, world_size, eval_iters=10):
     model.eval()
     device_type = device.split(":")[0]
-    losses = torch.zeros(eval_iters, device=device)
-    for k in range(eval_iters):
+    total = torch.zeros((), device=device)
+    for _ in range(eval_iters):
         x, y = val_loader.next_batch()
         x, y = x.to(device), y.to(device)
         with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-            _, loss = model(x, y)
-        losses[k] = loss.detach()
-    val_loss = losses.mean()
-    if ddp:
-        dist.all_reduce(val_loss, op=dist.ReduceOp.SUM)   # HCCL 对 AVG 支持看版本，SUM 再除最稳
+            _, _, ce, _, _, _ = model(x, y, return_aux=True)
+        total += ce.detach()
+    val_loss = total / eval_iters
+    if dist_enabled:
+        dist.all_reduce(val_loss, op=dist.ReduceOp.SUM)
         val_loss /= world_size
     model.train()
     return val_loss.item()
 
 
-def fit(model, config, device, ddp, rank, world_size, master_process, resume_path="ckpt.pt", swanlab_mod=None):
-    raw_model = model.module if ddp else model
+def fit(model, config, device, dist_enabled, rank, world_size, master_process,
+        resume_path="ckpt.pt", swanlab_mod=None, use_fsdp=False,
+        save_every=1000, eval_every=100, eval_iters=10, log_every=10, data_root="data"):
     save_path = os.environ.get("SAVE_CKPT", resume_path)
 
     assert config.total_batch_size % (config.B * config.T * world_size) == 0, \
-        "make sure total batch size is divisible by B * T * 进程数"
+        "total_batch_size 必须能被 B * T * 进程数 整除"
     grad_accum_steps = config.total_batch_size // (config.B * config.T * world_size)
     if master_process:
         print("开始训练：", config)
-        print(f"总批次是: {config.total_batch_size}")
-        print(f"计算得到的梯度累计步数: {grad_accum_steps}")
+        print(f"总批次 tokens/step={config.total_batch_size}，梯度累计步数={grad_accum_steps}")
 
     train_loader = dataloader_lite(config.B, config.T, process_rank=rank,
-                                   num_processes=world_size, split="train", verbose=master_process)
-    # val 所有 rank 读同一批，否则 all_reduce 出来的 val_loss 会随卡数变化
-    val_loader = dataloader_lite(config.B, config.T, process_rank=0,
-                                 num_processes=1, split="val", verbose=master_process)
-
-    optim = raw_model.setup_optimizers(weight_decay=0.1, learning_rate=config.max_lr,
-                                           device=device, log=master_process)
+                                   num_processes=world_size, split="train",
+                                   data_root=data_root, verbose=master_process)
+    val_loader = dataloader_lite(config.B, config.T, process_rank=rank,
+                                 num_processes=world_size, split="val",
+                                 data_root=data_root, verbose=master_process)
     device_type = device.split(":")[0]
 
-    start_step = 0
-    tokens_seen = 0
-    if os.path.exists(resume_path):
-        ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
-        missing, unexpected = raw_model.load_state_dict(ckpt["model"], strict=False)
-        if "optimizer" not in ckpt or "step" not in ckpt:
-            # SFT 的 sft_ckpt.pt 只有 {"model": ...}：只加载权重，预训练从 step 0 重新开始
-            if master_process:
-                print(f"加载权重 {resume_path}（无优化器/步数，预训练从头计数）")
-                print(f"      missing={list(missing)[:4]} unexpected={list(unexpected)[:4]}")
-        else:
-            optim.load_state_dict(ckpt["optimizer"])
-            start_step = int(ckpt["step"]) + 1
-            # 新 ckpt 显式记了累计 token；旧 ckpt 按 step 反推
-            tokens_seen = int(ckpt.get("total_tokens", start_step * config.total_batch_size))
-            if master_process:
-                print(f"续训：{resume_path} step={ckpt['step']} loss={ckpt['loss']:.4f} "
-                      f"tokens={tokens_seen/1e9:.4f}B -> 从第 {start_step} 步开始")
-                print(f"      missing={list(missing)[:4]} unexpected={list(unexpected)[:4]}")
-            if tokens_seen > 0:   # 按 token 位置跳过已经看过的数据，配置里的 B/T 改了也对得上
-                skip_batches = tokens_seen // (config.B * config.T * world_size)
-                train_loader.skip_batches(skip_batches)
-            if master_process:
-                print(f"数据位置：shard {train_loader.current_shard}/{len(train_loader.shards)} "
-                      f"offset {train_loader.current_position}")
-        ckpt = None
-    elif master_process:
-        print(f"没找到 {resume_path}，从头训练")
+    optim = model.setup_optimizers(weight_decay=0.1, learning_rate=config.max_lr,
+                                   device=device, log=master_process)
+    start_step, tokens_seen = load_checkpoint(resume_path, model, optim, use_fsdp, master_process)
+    if start_step == 0 and master_process:
+        print(f"没找到可续训的 checkpoint（{resume_path}），从头训练")
+    if tokens_seen > 0:
+        # 每个 rank 每步读 grad_accum_steps 个微批；单进程/FSDP 都用同一个 tokens_seen 跳过
+        skip_batches = tokens_seen // (config.B * config.T * world_size)
+        train_loader.skip_batches(skip_batches)
 
     model.train()
+    last_step = start_step - 1
+    last_loss = 0.0
     for i in range(start_step, config.max_steps):
         s = time.time()
-        optim.zero_grad()
-        loss_add = torch.zeros((), device=device)
+        optim.zero_grad(set_to_none=True)
+        loss_total = 0.0
+        ce_sum, aux_sum, z_sum, load_sum, drop_sum = 0.0, 0.0, 0.0, 0.0, 0.0
         for microstep in range(grad_accum_steps):
             x, y = train_loader.next_batch()
             x, y = x.to(device), y.to(device)
-            with torch.autocast(device_type=device_type, dtype=torch.bfloat16):   # forward use bf16
-                logits, loss = model(x, y)
-            loss = loss / grad_accum_steps
-            loss_add += loss.detach()
-            # 最后一个 microstep 才同步梯度并求平均
-            if ddp:
-                model.require_backward_grad_sync = (microstep == grad_accum_steps - 1)
-            loss.backward()
-        if ddp:
-            dist.all_reduce(loss_add, op=dist.ReduceOp.SUM)
-            loss_add /= world_size
+            if use_fsdp and hasattr(model, "set_requires_gradient_sync"):
+                model.set_requires_gradient_sync(microstep == grad_accum_steps - 1)
+            with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                _, loss, ce, aux, zl, stats = model(x, y, return_aux=True)
+            (loss / grad_accum_steps).backward()
+            loss_total += float(loss.detach()) / grad_accum_steps
+            ce_sum += float(ce.detach()) / grad_accum_steps
+            aux_sum += float(aux.detach()) / grad_accum_steps
+            z_sum += float(zl.detach()) / grad_accum_steps
+            load_sum += float(stats["load_ratio"]) / grad_accum_steps
+            drop_sum += float(stats["drop_rate"]) / grad_accum_steps
+        if use_fsdp and hasattr(model, "set_requires_gradient_sync"):
+            model.set_requires_gradient_sync(True)
 
-        lr = raw_model.get_lr(i)
-        for param_group in optim.param_groups:
-            param_group['lr'] = lr
+        lr = model.get_lr(i)
+        for group in optim.param_groups:
+            group["lr"] = lr
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optim.step()
-        tokens_seen += config.total_batch_size   # 每步所有 rank 合计消耗的 token 数
+        last_step = i
+        last_loss = loss_total
+        tokens_seen += config.total_batch_size
         if device.startswith("npu"):
             torch.npu.synchronize()
         elif device.startswith("cuda"):
             torch.cuda.synchronize()
         e = time.time()
 
-        if i % 100 == 0:  # 所有 rank 都要进
-            val_loss = estimate_loss(model, val_loader, device, ddp, world_size)
+        if i % eval_every == 0 and i > 0:
+            val_loss = estimate_loss(model, val_loader, device, dist_enabled, world_size, eval_iters=eval_iters)
             if master_process:
-                print(f"step {i:>5d} | val_loss: {val_loss:.4f} | perplexity: {math.exp(val_loss):.2f}")
+                print(f"step {i:>6d} | val_loss: {val_loss:.4f} | ppl: {math.exp(min(val_loss, 50)):.2f}")
                 if swanlab_mod is not None:
-                    swanlab_mod.log({"val_loss": val_loss, "perplexity": math.exp(val_loss)}, step=i)
+                    swanlab_mod.log({"val_loss": val_loss, "val_ppl": math.exp(min(val_loss, 50))}, step=i)
 
-        if master_process:
-            tokens_per_s = config.B * config.T * grad_accum_steps * world_size / (e - s)
-            print(f"{i:>5d}轮 | lr: {lr:.2e}| loss: {loss_add.item():>7.3f}| norm: {norm:>7.4f} | "
-                  f"time: {(e-s)*1000:>7.2f}ms | "
-                  f"token/s : {tokens_per_s:>7.2f} | tokens: {tokens_seen/1e9:.4f}B")
+        if master_process and (i % log_every == 0 or i == config.max_steps - 1):
+            tokens_per_s = config.total_batch_size / max(e - s, 1e-9)
+            print(f"{i:>6d} | lr {lr:.2e} | ce {ce_sum:.4f} | loss {loss_total:.4f} | "
+                  f"aux {aux_sum:.4f} | z {z_sum:.4f} | load {load_sum:.2f} | drop {drop_sum*100:.3f}% | "
+                  f"norm {float(norm):.3f} | {tokens_per_s:,.0f} tok/s | {(e-s)*1000:.0f}ms/step | "
+                  f"{tokens_seen/1e9:.3f}B tok")
             if swanlab_mod is not None:
-                swanlab_mod.log({"loss": loss_add.item(), "lr": lr, "grad_norm": float(norm),
-                                 "step_time_ms": (e - s) * 1000, "tokens_per_s": tokens_per_s,
-                                 "tokens": tokens_seen}, step=i)
+                swanlab_mod.log({
+                    "ce_loss": ce_sum, "loss": loss_total, "aux_loss": aux_sum, "z_loss": z_sum,
+                    "load_ratio": load_sum, "drop_rate": drop_sum, "lr": lr,
+                    "grad_norm": float(norm), "tokens_per_s": tokens_per_s,
+                    "step_time_ms": (e - s) * 1000, "tokens": tokens_seen,
+                }, step=i)
 
-        if master_process and i % 1000 == 0:
-            tmp = save_path + ".tmp"
-            torch.save({'step': i, 'total_tokens': tokens_seen, 'model': raw_model.state_dict(),
-                        'optimizer': optim.state_dict(), 'loss': loss_add.item()}, tmp)
-            os.replace(tmp, save_path)
+        if save_every > 0 and i % save_every == 0:
+            save_checkpoint(save_path, model, optim, i, tokens_seen, loss_total, use_fsdp, master_process)
+            if master_process:
+                print(f"已保存 checkpoint: {save_path} (step {i})")
+
+    # 训练结束保存（resume 后已到 max_steps 时不再重复覆盖）
+    if last_step >= 0:
+        save_checkpoint(save_path, model, optim, last_step, tokens_seen, last_loss,
+                        use_fsdp, master_process)
+        if master_process:
+            print(f"训练完成，已保存 {save_path}")
+    return model
+
+
+def merge_dcp(ckpt_path="ckpt.pt", out_path="ckpt_merged.pt"):
+    """把 FSDP 的 DCP 目录合并成单文件 checkpoint（含 meta 的 step/tokens/loss），供 gen / sft 读取。"""
+    if not os.path.isdir(ckpt_path):
+        raise SystemExit(f"{ckpt_path} 不是 FSDP DCP 目录；单进程 ckpt 无需合并")
+    from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
+    dcp_to_torch_save(ckpt_path, out_path)
+    merged = torch.load(out_path, map_location="cpu", weights_only=False)
+    meta_path = os.path.join(ckpt_path, "meta.json")
+    if os.path.exists(meta_path):
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+        merged.update(meta)
+        tmp = out_path + ".tmp"
+        torch.save(merged, tmp)
+        os.replace(tmp, out_path)
+    print(f"已合并 DCP 目录 {ckpt_path} -> {out_path}")
 
 
 def train_main(resume_path="ckpt.pt", device_arg=None, use_swanlab=False,
-               swanlab_project="unnamed", swanlab_name=None):
-    device, ddp, rank, local_rank, world_size, master_process = setup_distributed(device_arg)
-    torch.manual_seed(1337)                 # 放在建模型之前，权重初始化才可复现
+               swanlab_project="unnamed", swanlab_name=None, fsdp_shard=2,
+               save_every=1000, data_root="data"):
+    device, dist_enabled, rank, local_rank, world_size, master_process = setup_distributed(device_arg)
+    torch.manual_seed(1337)
     config = AdelieConfig()
     model = Adelie(config)
+    total, active = count_parameters(model)
     if master_process:
-        print(f"总参数：{sum(p.nelement() for p in model.parameters())}")
+        print(f"总参数：{total:,} ({total/1e9:.3f}B)，激活参数（不含输入 embedding 查表）："
+              f"{active:,} ({active/1e9:.3f}B)")
     model.to(device)
-    if ddp:
-        model = DDP(model, device_ids=[local_rank])
+    use_fsdp = dist_enabled and world_size > 1
+    if use_fsdp:
+        model = wrap_fsdp(model, device, world_size, shard_size=fsdp_shard,
+                          master_process=master_process)
 
     swanlab_mod = None
-    if use_swanlab and master_process:   # 只有 rank0 上报，其它卡不 init
+    if use_swanlab and master_process:
         try:
             import swanlab
         except ImportError:
             raise SystemExit("--swanlab 需要先安装：pip install swanlab，然后 swanlab login")
         swanlab.init(project=swanlab_project, experiment_name=swanlab_name,
                      config=dict(vars(config), device=device, world_size=world_size,
-                                 resume=resume_path))
+                                 resume=resume_path, fsdp_shard=fsdp_shard))
         swanlab_mod = swanlab
         print(f"已开启 SwanLab：project={swanlab_project}")
     try:
-        fit(model, config, device, ddp, rank, world_size, master_process, resume_path,
-            swanlab_mod=swanlab_mod)
+        fit(model, config, device, dist_enabled, rank, world_size, master_process,
+            resume_path, swanlab_mod=swanlab_mod, use_fsdp=use_fsdp,
+            save_every=save_every, data_root=data_root)
     finally:
         if swanlab_mod is not None:
             swanlab_mod.finish()
-        if ddp:
+        if dist_enabled:
             dist.destroy_process_group()
 
 
-# 推理区 
+# ===== 推理区 =====
 
 TOKENIZER_NAME = "Qwen/Qwen3-0.6B-Base"
+
+
+@torch.no_grad()
 def generate_text(model, tokenizer, prompt, device, max_new_tokens=64,
                   temperature=0.8, top_k=50):
     model.eval()
@@ -535,11 +932,14 @@ def generate_text(model, tokenizer, prompt, device, max_new_tokens=64,
     out = model.generate(idx, max_new_tokens, temperature=temperature, top_k=top_k)
     return tokenizer.decode(out[0].tolist())
 
+
 def infer(ckpt_path="ckpt.pt", prompt="你好", max_new_tokens=64,
           temperature=0.8, top_k=50, device_arg=None):
     device = pick_device(device_arg)
     config = AdelieConfig()
     model = Adelie(config)
+    if os.path.isdir(ckpt_path):
+        raise SystemExit("gen 目前读单文件 ckpt.pt；FSDP 的 DCP 目录需要先合并权重再推理")
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
     model.load_state_dict(state)
@@ -549,7 +949,7 @@ def infer(ckpt_path="ckpt.pt", prompt="你好", max_new_tokens=64,
                          max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k)
 
 
-# ===== SFT（指令微调）区 =====
+# ===== SFT（指令微调）区（保持 1 代的用法）=====
 # 数据格式：JSONL，每行一条对话：
 # {"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}
 # 模板用 Qwen3 自带的 ChatML 特殊 token：<|im_start|>(151644) / <|im_end|>(151645)
@@ -560,8 +960,7 @@ IM_END = "<|im_end|>"
 
 def _load_tokenizer():
     tk = Tokenizer.from_pretrained(TOKENIZER_NAME)
-    # tokenizers 1.0.0：compile() 返回一个新的 CompiledTokenizer（encode/decode/token_to_id 都在它上面），
-    # 旧版（0.2x）没有 compile，直接用 tk 即可
+    # tokenizers 1.0.0：compile() 返回一个新的 CompiledTokenizer；旧版（0.2x）没有 compile
     if hasattr(tk, "compile"):
         tk = tk.compile()
     return tk
@@ -595,7 +994,6 @@ def sft_encode(tokenizer, messages, max_len):
         else:
             labels += [-100] * (len(head) + len(body))
     ids, labels = ids[:max_len], labels[:max_len]
-    # 模型在位置 t 预测的是 ids[t+1]：x 去掉最后一个、y 去掉第一个，实现错位对齐
     x = torch.tensor(ids[:-1], dtype=torch.long)
     y = torch.tensor(labels[1:], dtype=torch.long)
     return x, y
@@ -616,12 +1014,12 @@ def sft_fit(model, config, tokenizer, data_path, device, ddp=False, rank=0, worl
     for epoch in range(epochs):
         random.shuffle(samples)
         per_rank = (len(samples) // (batch_size * world_size)) * batch_size
-        my = samples[rank * per_rank:(rank + 1) * per_rank]   # 多卡各 rank 取不同数据，保证步数一致
+        my = samples[rank * per_rank:(rank + 1) * per_rank]
         for i in range(0, len(my), batch_size):
             pairs = [sft_encode(tokenizer, msgs, T) for msgs in my[i:i + batch_size]]
-            L = max(len(x) for x, _ in pairs)                 # 批内按最长样本 pad 到 L
+            L = max(len(x) for x, _ in pairs)
             x = torch.full((len(pairs), L), pad_id, dtype=torch.long)
-            y = torch.full((len(pairs), L), -100, dtype=torch.long)   # 补出来的位置不算 loss
+            y = torch.full((len(pairs), L), -100, dtype=torch.long)
             for j, (xi, yi) in enumerate(pairs):
                 x[j, :len(xi)] = xi
                 y[j, :len(yi)] = yi
@@ -706,7 +1104,8 @@ def chat(ckpt_path="sft_ckpt.pt", prompt="你好", max_new_tokens=128,
     prompt_ids = ([im_start] + tk.encode("user\n" + prompt, add_special_tokens=False).ids
                   + [im_end, nl, im_start] + tk.encode("assistant\n", add_special_tokens=False).ids)
     idx = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-    out = model.generate(idx, max_new_tokens, temperature=temperature, top_k=top_k)[0]
+    out = model.generate(idx, max_new_tokens, temperature=temperature, top_k=top_k,
+                         stop_id=im_end)[0]
     out = out[len(prompt_ids):].tolist()
     if im_end in out:
         out = out[:out.index(im_end)]
@@ -718,11 +1117,16 @@ def main():
     sub = parser.add_subparsers(dest="mode", required=True)
 
     p_train = sub.add_parser("train", help="训练 / 续训")
-    p_train.add_argument("--resume", default=os.environ.get("RESUME_CKPT", "ckpt.pt"))
+    p_train.add_argument("--resume", default=os.environ.get("RESUME_CKPT", "ckpt.pt"),
+                         help="单进程是 ckpt 文件；多卡 FSDP 是 DCP 目录")
     p_train.add_argument("--device", default=None,
                          help="指定设备，如 npu / npu:0 / cuda:0 / mps / cpu；不写则自动检查")
+    p_train.add_argument("--fsdp-shard", type=int, default=2,
+                         help="FSDP 分片组卡数（默认 2；8 卡即 4 份数据副本，每份 2 卡分片）")
+    p_train.add_argument("--save-every", type=int, default=1000, help="每多少步保存一次 checkpoint")
+    p_train.add_argument("--data-dir", default="data", help="数据分片目录（train/val .npy）")
     p_train.add_argument("--swanlab", action="store_true",
-                         help="用 SwanLab 云端记录训练指标（需先 pip install swanlab && swanlab login），不用再把输出存 txt")
+                         help="用 SwanLab 云端记录训练指标（需先 pip install swanlab && swanlab login）")
     p_train.add_argument("--swanlab-project", default=os.environ.get("SWANLAB_PROJECT", "unknown"))
     p_train.add_argument("--swanlab-name", default=os.environ.get("SWANLAB_NAME"))
 
@@ -744,12 +1148,14 @@ def main():
     p_sft.add_argument("--batch-size", type=int, default=4)
     p_sft.add_argument("--device", default=None,
                        help="指定设备，如 npu / npu:0 / cuda:0 / mps / cpu；不写则自动检查")
-    p_sft.add_argument("--resume", dest="resume_sft", default=None,
-                       help="从上次 SFT 的 sft_ckpt.pt 继续训练（不填就从 --ckpt 预训练权重开始）")
     p_sft.add_argument("--swanlab", action="store_true",
                        help="用 SwanLab 云端记录 SFT 指标（需先 pip install swanlab && swanlab login）")
     p_sft.add_argument("--swanlab-project", default=os.environ.get("SWANLAB_PROJECT", "unknown"))
     p_sft.add_argument("--swanlab-name", default=os.environ.get("SWANLAB_NAME"))
+
+    p_merge = sub.add_parser("merge", help="把 FSDP 的 DCP 目录合并为单文件 checkpoint（gen / sft 用）")
+    p_merge.add_argument("--ckpt", default="ckpt.pt", help="FSDP DCP 目录")
+    p_merge.add_argument("--out", default="ckpt_merged.pt", help="输出单文件 checkpoint")
 
     p_chat = sub.add_parser("chat", help="SFT 后的指令对话推理")
     p_chat.add_argument("--ckpt", default="sft_ckpt.pt")
@@ -762,11 +1168,14 @@ def main():
 
     args = parser.parse_args()
     if args.mode == "train":
-        train_main(args.resume, args.device, args.swanlab, args.swanlab_project, args.swanlab_name)
+        train_main(args.resume, args.device, args.swanlab, args.swanlab_project, args.swanlab_name,
+                   fsdp_shard=args.fsdp_shard, save_every=args.save_every, data_root=args.data_dir)
     elif args.mode == "sft":
-        sft_main(args.resume_sft or args.ckpt, args.data, args.out,
+        sft_main(args.ckpt, args.data, args.out,
                  args.epochs, args.lr, args.batch_size, args.device,
                  args.swanlab, args.swanlab_project, args.swanlab_name)
+    elif args.mode == "merge":
+        merge_dcp(args.ckpt, args.out)
     elif args.mode == "chat":
         print(chat(args.ckpt, args.prompt, args.max_new_tokens, args.temperature, args.top_k, args.device))
     else:
