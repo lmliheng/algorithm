@@ -35,6 +35,9 @@ from tokenizers import Tokenizer
 
 SUPPORTED_EXTS = (".jsonl", ".json", ".csv", ".parquet")
 
+# 每次 encode_batch 的文档数：批量越大 tokenizer 吞吐越高（实测 256 篇一批 → 1.5-2M tok/s/进程）
+DOC_BATCH = 256
+
 # parquet 只读需要的列，避免把 id/metadata 等大列读进内存
 KNOWN_FIELDS = {
     "messages", "text", "content", "instruction", "input", "output", "question",
@@ -221,7 +224,7 @@ class Source:
 
     def _advance_file(self):
         self._row_iter = None
-        self._doc_buffer = []
+        # 注意：不在这里清空 _doc_buffer —— 文件尾已读入的文档要留给下一批 encode
         self.cur_file_idx += 1
         self.file_pos = 0
         self.skip_remaining = 0
@@ -231,49 +234,52 @@ class Source:
     def _load_next_batch(self):
         """从当前文件读文档 -> 一批文档分词 -> np.int32 数组（含 eot 分隔）；没有更多返回 None。"""
         while not self.exhausted:
-            if self._doc_buffer:
-                docs = self._doc_buffer[:64]
-                del self._doc_buffer[:64]
-                encs = self.tk.encode_batch(docs, add_special_tokens=False)
-                flat = []
-                for enc in encs:
-                    flat.append(self.eot)
-                    flat.extend(enc.ids)
-                if not flat:
-                    continue
-                arr = np.asarray(flat, dtype=np.int32)
-                if arr.max() >= self.vocab_size:
-                    raise ValueError(f"{self.files[self.cur_file_idx]} 出现超词表 token id {int(arr.max())} >= {self.vocab_size}")
-                if self.skip_remaining > 0:
-                    if self.skip_remaining >= arr.size:
-                        self.skip_remaining -= arr.size
-                        continue
-                    arr = arr[self.skip_remaining:]
-                    self.skip_remaining = 0
-                return arr
-            if self._row_iter is None:
-                self._open_file(self.cur_file_idx)
+            # 先攒满一批（DOC_BATCH 篇或读到文件尾），再一次性 encode_batch（批量比逐篇快几倍）
+            while len(self._doc_buffer) < DOC_BATCH and not self.exhausted:
                 if self._row_iter is None:
+                    self._open_file(self.cur_file_idx)
+                    if self._row_iter is None:
+                        self._advance_file()
+                        continue
+                try:
+                    row = next(self._row_iter)
+                except StopIteration:
                     self._advance_file()
                     continue
-            try:
-                row = next(self._row_iter)
-            except StopIteration:
-                self._advance_file()
+                except Exception as e:
+                    path = self.files[self.cur_file_idx]
+                    if path not in self._warned_files:
+                        self._warned_files.add(path)
+                        print(f"  警告：读 {path} 中断：{e}，跳过该文件剩余内容", flush=True)
+                    self._advance_file()
+                    continue
+                try:
+                    text = extract_text(row)
+                except Exception:
+                    text = None
+                if text:
+                    self._doc_buffer.append(text)
+            if not self._doc_buffer:
+                break
+            docs = self._doc_buffer[:DOC_BATCH]
+            del self._doc_buffer[:DOC_BATCH]
+            encs = self.tk.encode_batch(docs, add_special_tokens=False)
+            flat = []
+            for enc in encs:
+                flat.append(self.eot)
+                flat.extend(enc.ids)
+            if not flat:
                 continue
-            except Exception as e:
-                path = self.files[self.cur_file_idx]
-                if path not in self._warned_files:
-                    self._warned_files.add(path)
-                    print(f"  警告：读 {path} 中断：{e}，跳过该文件剩余内容", flush=True)
-                self._advance_file()
-                continue
-            try:
-                text = extract_text(row)
-            except Exception:
-                text = None
-            if text:
-                self._doc_buffer.append(text)
+            arr = np.asarray(flat, dtype=np.int32)
+            if arr.max() >= self.vocab_size:
+                raise ValueError(f"{self.files[self.cur_file_idx]} 出现超词表 token id {int(arr.max())} >= {self.vocab_size}")
+            if self.skip_remaining > 0:
+                if self.skip_remaining >= arr.size:
+                    self.skip_remaining -= arr.size
+                    continue
+                arr = arr[self.skip_remaining:]
+                self.skip_remaining = 0
+            return arr
         return None
 
     def pull(self, n):

@@ -8,6 +8,7 @@ import argparse
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint_block
 from tokenizers import Tokenizer
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -18,7 +19,6 @@ try:
 except ImportError:
     torch_npu = None
 
-# ===== Adelie 2 代（3B 总参 / 0.5B 激活的 MoE）=====
 # 结构：RMSNorm + GQA(全注意力) / chunkwise 线性注意力 3:1 混搭 + RoPE + QK norm
 #       + SwiGLU 共享/路由专家 MoE（32 专家 top-2，共享 1 个，aux loss + z-loss，路由器 FP32）
 #       + untied embedding / lm_head；上下文 8k；训练用 FSDP2（2 卡一组分片，8 卡=4 份数据副本）
@@ -165,36 +165,57 @@ def _linear_chunk(q, k, v, decay, chunk_size):
     递推定义：S_t = decay_t * S_{t-1} + k_t v_t^T, z_t = decay_t * z_{t-1} + k_t
               o_t = (q_t S_t) / (q_t · z_t + eps)
     q/k/v: (B,H,T,D) float32；decay: (B,H,T) in (0,1]。返回 out, (S, z)。
+
+    实现：chunk 内（intra）部分把 nC 个 chunk 并成一个 batch 一次算（大 bmm），
+    只有跨 chunk 的状态递推是串行循环（每个 chunk 一次，而非每个 token 一次）。
+    T 不是 chunk_size 整数倍时尾部零填充（k=0、decay=1 → 不改变状态），结果截回 T。
     """
     B, H, T, D = q.shape
+    C = int(chunk_size)
+    nC = (T + C - 1) // C
+    Tp = nC * C
+    if Tp != T:
+        pad = (0, 0, 0, Tp - T)
+        q = F.pad(q, pad); k = F.pad(k, pad); v = F.pad(v, pad)
+        decay = F.pad(decay, (0, Tp - T), value=1.0)
+    BH = B * H
     log_d = torch.log(decay.clamp(min=1e-4))
-    S = torch.zeros(B, H, D, D, dtype=torch.float32, device=q.device)
-    z = torch.zeros(B, H, D, dtype=torch.float32, device=q.device)
-    out = torch.empty_like(v)
-    for start in range(0, T, chunk_size):
-        end = min(start + chunk_size, T)
-        C = end - start
-        qc = q[:, :, start:end]
-        kc = k[:, :, start:end]
-        vc = v[:, :, start:end]
-        Dcum = torch.cumsum(log_d[:, :, start:end], dim=-1)       # (B,H,C) <= 0
-        idx = torch.arange(C, device=q.device)
-        causal = idx.unsqueeze(1) >= idx.unsqueeze(0)              # (C,C) 行 i 列 j，i >= j 时可见
-        attn = torch.matmul(qc, kc.transpose(-1, -2))              # (B,H,C,C)
-        diff = Dcum.unsqueeze(-1) - Dcum.unsqueeze(-2)             # (B,H,C,C)
-        weights = attn * torch.exp(diff.masked_fill(~causal, -float("inf"))) * causal
-        intra_num = torch.matmul(weights, vc)                      # (B,H,C,D)
-        scale = torch.exp(Dcum).unsqueeze(-1)                      # (B,H,C,1)
-        cross_num = torch.matmul(qc, S) * scale                    # (B,H,C,D)
-        cross_den = torch.matmul(qc, z.unsqueeze(-1)).squeeze(-1) * torch.exp(Dcum)
-        den = weights.sum(dim=-1) + cross_den
-        out[:, :, start:end] = (intra_num + cross_num) / den.clamp(min=1e-6).unsqueeze(-1)
-        last = Dcum[:, :, -1]                                      # (B,H)
-        w = torch.exp(Dcum[:, :, -1:] - Dcum)                      # (B,H,C)
-        k_w = kc * w.unsqueeze(-1)
-        S = S * torch.exp(last).unsqueeze(-1).unsqueeze(-1) + torch.matmul(k_w.transpose(-1, -2), vc)
-        z = z * torch.exp(last).unsqueeze(-1) + k_w.sum(dim=-2)
-    return out, (S, z)
+    Dcum = log_d.reshape(BH, nC, C).cumsum(-1)                     # (BH, nC, C) <= 0
+    # 转成 chunk-major 顺序：第 i 个 chunk 的 BH 行连续，方便逐 chunk 取用与拼接
+    def to_chunks(x):
+        return x.contiguous().view(BH, nC, C, D).permute(1, 0, 2, 3).reshape(nC * BH, C, D)
+    qh, kh, vh = to_chunks(q), to_chunks(k), to_chunks(v)
+    Dflat = Dcum.permute(1, 0, 2).reshape(nC * BH, C)              # (nC*BH, C)
+    # 与 chunk 递推无关的量先在循环外整批算好（NPU 上逐 op 启动开销 ~30us，循环里少一个 op 都值）
+    E = torch.exp(Dflat)                                           # (nC*BH, C) 跨 chunk 的 scale
+    decay_end = torch.exp(Dflat[:, -1])                            # (nC*BH,)
+    kW = kh * torch.exp(Dflat[:, -1:] - Dflat).unsqueeze(-1)       # (nC*BH, C, D)
+    z_all = kW.sum(dim=-2)                                         # (nC*BH, D)
+    idx = torch.arange(C, device=q.device)
+    causal = idx.unsqueeze(1) >= idx.unsqueeze(0)                  # (C,C) 行 i 列 j，i >= j 时可见
+    attn = torch.bmm(qh, kh.transpose(1, 2))                       # (nC*BH, C, C)
+    diff = Dflat.unsqueeze(-1) - Dflat.unsqueeze(-2)               # (nC*BH, C, C)
+    weights = torch.exp(diff.masked_fill(~causal, float("-inf"))) * attn
+    intra = torch.bmm(weights, vh)                                 # (nC*BH, C, D)
+    den_intra = weights.sum(-1)                                    # (nC*BH, C)
+    S = torch.zeros(BH, D, D, dtype=torch.float32, device=q.device)
+    z = torch.zeros(BH, D, dtype=torch.float32, device=q.device)
+    outs = []
+    for i in range(nC):
+        sl = slice(i * BH, (i + 1) * BH)
+        qi = qh[sl]
+        scale = E[sl]                                              # (BH, C)
+        cross_num = torch.bmm(qi, S) * scale.unsqueeze(-1)         # (BH, C, D)
+        cross_den = torch.bmm(qi, z.unsqueeze(-1)).squeeze(-1) * scale
+        den = den_intra[sl] + cross_den
+        outs.append((intra[sl] + cross_num) / den.clamp(min=1e-6).unsqueeze(-1))
+        d_end = decay_end[sl].unsqueeze(-1)                        # (BH, 1)
+        S = S * d_end.unsqueeze(-1) + torch.bmm(kW[sl].transpose(1, 2), vh[sl])
+        z = z * d_end + z_all[sl]
+    out = torch.cat(outs, dim=0).view(nC, BH, C, D).permute(1, 0, 2, 3).reshape(B, H, Tp, D)
+    if Tp != T:
+        out = out[:, :, :T]
+    return out.contiguous(), (S.view(B, H, D, D), z.view(B, H, D))
 
 
 def _linear_step(q, k, v, decay, state):
@@ -385,7 +406,7 @@ class AdelieConfig:
 
         # 注意力混搭
         self.attn_full_every = 4          # 每 4 层 1 层全注意力
-        self.linear_chunk_size = 128
+        self.linear_chunk_size = 256      # 线性注意力分块大小：chunk 内 intra 部分整批 bmm，chunk 大→kernel 少；256 兼顾 32GB 卡显存
         self.rope_base = 10000.0
 
         # 训练配置
@@ -395,6 +416,9 @@ class AdelieConfig:
         self.T = 8192                     # 训练序列长度（必须 <= block_size）
         self.dropout = 0.0
         self.bias = False
+        self.grad_checkpoint = True       # 逐 block 激活重算：省显存（32GB 卡跑 8k 必须），多花约 30% 算力
+        self.chunked_loss = True          # 分块 lm_head + cross_entropy：不物化 (B*T, V) 全量 logits 与 fp32 softmax
+        self.loss_chunk_size = 512        # 每块 token 数（151936 词表下一块 fp32 缓冲约 0.6GB）
         self.max_steps = 57220            # 57220 * 1M ≈ 60B tokens
         self.max_lr = 3e-4
         self.min_lr = 3e-5
@@ -454,10 +478,19 @@ class Adelie(nn.Module):
         sin = self.rope.sin
         auxs, zls, loads, drops = [], [], [], []
         new_past = [] if use_cache else None
+        # 训练时逐 block 激活重算（省掉每层保存的中间激活；32GB 卡跑 8k 必须）。
+        # 推理/带 cache 生成不重算。
+        use_ckpt = (self.config.grad_checkpoint and self.training and torch.is_grad_enabled()
+                    and not use_cache and past is None)
         for i, block in enumerate(self.blocks):
             layer_cache = past[i] if past is not None else None
-            x, (aux, zl, load, drop), c = block(
-                x, cos, sin, pos_offset=pos_offset, cache=layer_cache, use_cache=use_cache)
+            if use_ckpt:
+                x, (aux, zl, load, drop), c = _grad_checkpoint_block(
+                    block, x, cos, sin, pos_offset, layer_cache, use_cache,
+                    use_reentrant=False)
+            else:
+                x, (aux, zl, load, drop), c = block(
+                    x, cos, sin, pos_offset=pos_offset, cache=layer_cache, use_cache=use_cache)
             auxs.append(aux); zls.append(zl); loads.append(load); drops.append(drop)
             if use_cache:
                 new_past.append(c)
@@ -471,15 +504,48 @@ class Adelie(nn.Module):
         }
         return x, new_past, aux_mean, z_mean, stats
 
-    def forward(self, idx, target=None, return_aux=False):
+    def _ce_chunk(self, hs, ys):
+        """单块 lm_head + cross_entropy（sum 归约）；被 checkpoint 包住，反向时重算 logits。"""
+        logits = self.lm_head(hs).float()
+        return F.cross_entropy(logits, ys, reduction="sum")
+
+    def _chunked_loss(self, hn, target, chunk_size):
+        """分块算 lm_head + cross_entropy：峰值显存只和 chunk_size 有关，
+        不再物化 (B*T, vocab) 的 bf16 logits 和 fp32 softmax 缓冲（8k×151936 约为 7.5GB）。
+        每块在 backward 时用激活重算重新算 logits（lm_head 多算一遍，约 10% 额外算力）。"""
+        flat_h = hn.reshape(-1, hn.size(-1))
+        flat_y = target.reshape(-1)
+        n = flat_h.size(0)
+        n_valid = (flat_y != -100).sum().clamp(min=1)
+        ce_sum = flat_h.new_zeros((), dtype=torch.float32)
+        for start in range(0, n, chunk_size):
+            hs = flat_h[start:start + chunk_size]
+            ys = flat_y[start:start + chunk_size]
+            if torch.is_grad_enabled():
+                part = _grad_checkpoint_block(self._ce_chunk, hs, ys, use_reentrant=False)
+            else:
+                part = self._ce_chunk(hs, ys)
+            ce_sum = ce_sum + part
+        return ce_sum / n_valid
+
+    def forward(self, idx, target=None, return_aux=False, return_logits=False):
         """训练/评测前向：返回 (logits, loss[, ce_loss, aux_loss, z_loss, stats])。
-        loss = ce + aux_loss_alpha * aux_mean + z_loss_beta * z_mean（已含两个 MoE 辅助 loss）。"""
+        loss = ce + aux_loss_alpha * aux_mean + z_loss_beta * z_mean（已含两个 MoE 辅助 loss）。
+        给了 target 且 config.chunked_loss=True（默认）时按块算 lm_head + CE，此时 logits 返回 None
+        （除非 return_logits=True 或 out 需要全量 logits 的调用方传 return_logits=True）。"""
         h, _, aux_mean, z_mean, stats = self._forward_hidden(idx)
-        logits = self.lm_head(self.norm_f(h))
+        hn = self.norm_f(h)
+        logits = None
         loss = None
         ce = None
+        chunked = self.config.chunked_loss and target is not None and not return_logits
+        if not chunked:
+            logits = self.lm_head(hn)
         if target is not None:
-            ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), target.reshape(-1))
+            if chunked:
+                ce = self._chunked_loss(hn, target, self.config.loss_chunk_size)
+            else:
+                ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), target.reshape(-1))
             loss = ce + self.config.aux_loss_alpha * aux_mean + self.config.z_loss_beta * z_mean
         if return_aux:
             return logits, loss, ce, aux_mean, z_mean, stats
@@ -686,10 +752,12 @@ def setup_distributed(requested=None):
 def wrap_fsdp(model, device, world_size, shard_size=2, master_process=True):
     """FSDP2：每 Block 单独 fully_shard（all-gather 与计算重叠），再包整模型。
     shard_size 是分片组大小（2 卡）；world_size > shard_size 时用 2D mesh = (replicate, shard)。
-    权重保持 FP32 存储、前向用 autocast BF16（路由器/QK norm 等需要 FP32 的地方不受影响）。"""
+    分片权重（主权重 + 优化器状态）保持 FP32；all-gather 出来的计算权重在前向/反向用 BF16
+    （MixedPrecisionPolicy，省一半 all-gather 显存与通信；路由器/QK norm 内部仍 FP32 累加）。
+    显存不够时配合 config.grad_checkpoint（逐 block 激活重算）。"""
     if world_size <= 1:
         return model
-    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
     from torch.distributed.device_mesh import init_device_mesh
     shard = min(shard_size, world_size)
     device_type = device.split(":")[0]
@@ -698,12 +766,19 @@ def wrap_fsdp(model, device, world_size, shard_size=2, master_process=True):
     else:
         mesh = init_device_mesh(device_type, (world_size // shard, shard),
                                 mesh_dim_names=("replicate", "shard"))
+    # 分片权重（优化器状态）保持 FP32，前向/反向 all-gather 出来的完整权重用 BF16：
+    # 省一半 all-gather 显存与通信。CPU 调试（gloo）不支持 bf16 reduce，跳过。
+    mp_kwargs = {}
+    if device_type != "cpu":
+        mp_kwargs["mp_policy"] = MixedPrecisionPolicy(param_dtype=torch.bfloat16,
+                                                       reduce_dtype=torch.bfloat16)
     for block in model.blocks:
-        fully_shard(block, mesh=mesh)
-    fully_shard(model, mesh=mesh)
+        fully_shard(block, mesh=mesh, **mp_kwargs)
+    fully_shard(model, mesh=mesh, **mp_kwargs)
     if master_process:
         print(f"FSDP2 已启用：world_size={world_size}, shard={shard}, "
-              f"mesh={tuple(mesh.shape)} names={mesh.mesh_dim_names}")
+              f"mesh={tuple(mesh.shape)} names={mesh.mesh_dim_names}, "
+              f"mp={'bf16' if mp_kwargs else 'off(CPU)'}")
     return model
 
 
@@ -840,6 +915,8 @@ def fit(model, config, device, dist_enabled, rank, world_size, master_process,
     for i in range(start_step, config.max_steps):
         s = time.time()
         optim.zero_grad(set_to_none=True)
+        if device.startswith("npu") and hasattr(torch.npu, "empty_cache"):
+            torch.npu.empty_cache()   # 回收上一步残留的缓存块，降低长跑时的显存碎片
         loss_total = 0.0
         ce_sum, aux_sum, z_sum, load_sum, drop_sum = 0.0, 0.0, 0.0, 0.0, 0.0
         for microstep in range(grad_accum_steps):
@@ -928,7 +1005,7 @@ def merge_dcp(ckpt_path="ckpt.pt", out_path="ckpt_merged.pt"):
 
 def train_main(resume_path="ckpt.pt", device_arg=None, use_swanlab=False,
                swanlab_project="unnamed", swanlab_name=None, fsdp_shard=2,
-               save_every=1000, data_root="data", max_steps=None):
+               save_every=1000, data_root="data", max_steps=None, total_batch_size=None):
     device, dist_enabled, rank, local_rank, world_size, master_process = setup_distributed(device_arg)
     torch.manual_seed(1337)
     config = AdelieConfig()
@@ -936,6 +1013,10 @@ def train_main(resume_path="ckpt.pt", device_arg=None, use_swanlab=False,
         config.max_steps = int(max_steps)
         if master_process:
             print(f"覆盖 max_steps={config.max_steps}（冒烟/短跑测试；正式 60B 训练不传 --max-steps）")
+    if total_batch_size is not None:
+        config.total_batch_size = int(total_batch_size)
+        if master_process:
+            print(f"覆盖 total_batch_size={config.total_batch_size}（冒烟/短跑测试；正式 60B 训练不传）")
     model = Adelie(config)
     total, active = count_parameters(model)
     if master_process:
@@ -1269,6 +1350,8 @@ def main():
     p_train.add_argument("--save-every", type=int, default=1000, help="每多少步保存一次 checkpoint")
     p_train.add_argument("--max-steps", type=int, default=None,
                          help="覆盖配置里的 max_steps（冒烟用；默认 57220 ≈ 60B tokens，同时决定 LR 余弦终点）")
+    p_train.add_argument("--total-batch-size", type=int, default=None,
+                         help="覆盖配置里的 total_batch_size（冒烟/调试用；默认 1M tokens/step，必须能被 B*T*卡数整除）")
     p_train.add_argument("--data-dir", default="data", help="数据分片目录（train/val .npy）")
     p_train.add_argument("--swanlab", action="store_true",
                          help="用 SwanLab 云端记录训练指标（需先 pip install swanlab && swanlab login）")
@@ -1330,7 +1413,7 @@ def main():
     if args.mode == "train":
         train_main(args.resume, args.device, args.swanlab, args.swanlab_project, args.swanlab_name,
                    fsdp_shard=args.fsdp_shard, save_every=args.save_every, data_root=args.data_dir,
-                   max_steps=args.max_steps)
+                   max_steps=args.max_steps, total_batch_size=args.total_batch_size)
     elif args.mode == "sft":
         sft_main(args.ckpt, args.data, args.out,
                  args.epochs, args.lr, args.batch_size, args.device,

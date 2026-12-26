@@ -130,6 +130,35 @@ torchrun --standalone --nproc_per_node=2 adelie2.py train \
 python adelie2.py train --device npu:0 --data-dir data --resume ckpt.pt
 ```
 
+### 2×32GB NPU（Ascend 910B4）上的显存与实测
+
+目标是 **2 张 32GB 卡跑 T=8192**，默认配置已经为此做了三件事（都在 `AdelieConfig` / `wrap_fsdp` 里）：
+
+- **FSDP 前向/反向计算权重用 BF16**（`MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=bf16)`，主权重与优化器状态仍 FP32）
+- **逐 block 激活重算**：`config.grad_checkpoint = True`（省掉每层中间激活，多花约 30% 算力）
+- **分块 lm_head + cross_entropy**：`config.chunked_loss = True, loss_chunk_size = 512`，不物化 `(B*T, vocab)` 的
+  7.5GB logits/softmax 缓冲
+- `config.linear_chunk_size = 256`：线性注意力 intra 部分整批 bmm、只有跨 chunk 状态递推是串行循环
+- 每步开头会 `torch.npu.empty_cache()`，避免长跑显存碎片
+
+实测（2×910B4 32GB，T=8192、total_batch_size=32768 冒烟）：
+- 显存：单卡峰值约 30-31GB / 32GB（参数 5.7GB + 优化器 11.5GB + 梯度 5.7GB 分片 FP32，加上 BF16 all-gather 与重算瞬时）
+- 吞吐：约 **2.5-3k tok/s**（18 层线性注意力块 ~164ms + 6 层全注意力块 ~43ms 每 microstep，2 卡分片）
+
+冒烟命令（直接用真实 8k 配置，只把 batch 调小、步数调少）：
+
+```bash
+torchrun --standalone --nproc_per_node=2 adelie2.py train \
+  --device npu --data-dir /cache/liheng/adelie2_smoke/shards \
+  --resume /cache/liheng/adelie2_smoke/ckpt_smoke --fsdp-shard 2 \
+  --save-every 1 --max-steps 2 --total-batch-size 32768
+```
+
+`--total-batch-size` 与 `--max-steps` 只用于冒烟/短跑，正式训练不要传。
+
+> 吞吐换算：60B tokens 在 2 卡 × 3k tok/s 下约需 230 天，单机 2 卡跑不完 60B；
+> 要么降低 token 预算（如 1B tokens ≈ 4 天），要么换更多/更大显存的卡。
+
 - 多卡时 `--resume` 指 FSDP DCP 目录（默认 `ckpt.pt` 会建同名目录；首次不存在会自动从头训练）
 - 从 checkpoint 续训会按已训练 tokens 跳过对应数据批次；单进程/多卡逻辑一致
 - 训练日志每 10 步打印 ce/loss/aux/z/load/drop/norm/吞吐/累计 tokens，每 100 步跑验证集（默认 10 个 micro-batch），每 `--save-every` 步保存
