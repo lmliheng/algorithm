@@ -124,4 +124,8 @@ python adelie2.py train --device npu:0 --data-dir data --resume ckpt.pt
 ```bash
 python adelie2.py merge --ckpt ckpt.pt --out ckpt_merged.pt
 python adelie2.py gen --ckpt ckpt_merged.pt --prompt "你好" --device npu:0
+# 批量测试续写效果（默认 16 条内置语句；也可直接在命令后写多条待续写语句）
+python adelie2.py cont --ckpt ckpt_merged.pt --device npu:0
+python adelie2.py cont --ckpt ckpt_merged.pt --temperature 0.8 --max-new-tokens 100 \
+  "今天北京的天气" "人工智能正在深刻改变" --out cont.jsonl
 ```

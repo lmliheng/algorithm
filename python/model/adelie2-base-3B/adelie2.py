@@ -26,6 +26,7 @@ except ImportError:
 # 多卡训练: torchrun --standalone --nproc_per_node=N adelie2.py train --swanlab
 # 合并多卡 DCP: python adelie2.py merge --ckpt ckpt.pt --out ckpt_merged.pt
 # 推理:     python adelie2.py gen --ckpt ckpt.pt --prompt "你要好好" --device npu:0
+# 续写测试: python adelie2.py cont --ckpt ckpt.pt --device npu:0   # 多条待续写语句；也可在后面直接写 "句子1" "句子2"
 # SFT:      python adelie2.py sft --ckpt ckpt.pt --data data/sft.jsonl --out sft_ckpt.pt --epochs 1 --lr 1e-5 --batch-size 4 --device npu:0
 # 多卡SFT:  torchrun --standalone --nproc_per_node=N adelie2.py sft --ckpt ckpt.pt --data data/sft.jsonl --out sft_ckpt.pt
 # 对话推理: python adelie2.py chat --ckpt sft_ckpt.pt --prompt "你好" --device npu:0
@@ -524,6 +525,52 @@ class Adelie(nn.Module):
             pos += 1
         return out
 
+    @torch.no_grad()
+    def continue_prompts(self, prompts, tokenizer, max_new_tokens=64,
+                         temperature=0.0, top_k=50):
+        """对多条待续写语句分别续写，返回每条结果的 dict 列表。
+
+        默认 temperature=0 贪心解码（便于对比不同 checkpoint）；temperature>0 采样。
+        生成遇到文档分隔符 <eot>（tokenizer.get_vocab_size()）会自然停止；prompt 超长时
+        只保留末尾 block_size - max_new_tokens 个 token。
+        返回字段：prompt / continuation / text / prompt_tokens / gen_tokens / elapsed_s。
+        """
+        device = next(self.parameters()).device
+        max_prompt = max(1, self.config.block_size - max_new_tokens)
+        tok_vocab = tokenizer.get_vocab_size() if hasattr(tokenizer, "get_vocab_size") else None
+        eot = int(tok_vocab) if tok_vocab is not None else None
+        stop_id = eot if (eot is not None and eot < self.config.vocab_size) else None
+        was_training = self.training
+        self.eval()
+        results = []
+        try:
+            for prompt in prompts:
+                ids = tokenizer.encode(prompt, add_special_tokens=False).ids
+                if not ids:
+                    raise ValueError(f"待续写语句为空：{prompt!r}")
+                if len(ids) > max_prompt:
+                    ids = ids[-max_prompt:]
+                idx = torch.tensor([ids], dtype=torch.long, device=device)
+                t0 = time.time()
+                out = self.generate(idx, max_new_tokens=max_new_tokens,
+                                    temperature=temperature, top_k=top_k, stop_id=stop_id)
+                gen_ids = out[0, len(ids):].tolist()
+                if stop_id is not None and gen_ids and gen_ids[-1] == stop_id:
+                    gen_ids = gen_ids[:-1]
+                continuation = tokenizer.decode(gen_ids, skip_special_tokens=True)
+                results.append({
+                    "prompt": prompt,
+                    "continuation": continuation,
+                    "text": prompt + continuation,
+                    "prompt_tokens": len(ids),
+                    "gen_tokens": len(gen_ids),
+                    "elapsed_s": round(time.time() - t0, 2),
+                })
+        finally:
+            if was_training:
+                self.train()
+        return results
+
     def setup_optimizers(self, weight_decay, learning_rate, device, log=True):
         """按权重维度分 decay / no-decay 两组；兼容 FSDP2（对 DTensor 参数也能用 named_parameters）。"""
         param_dict = {pn: p for pn, p in self.named_parameters() if p.requires_grad}
@@ -922,6 +969,26 @@ def train_main(resume_path="ckpt.pt", device_arg=None, use_swanlab=False,
 
 TOKENIZER_NAME = "Qwen/Qwen3-0.6B-Base"
 
+# `cont` 子命令默认的待续写语句（不传 --prompt / --prompts-file 时用）
+CONTINUATION_PROMPTS = [
+    "今天北京的天气",
+    "人工智能正在深刻改变",
+    "从前，在一个小村庄里",
+    "在数学中，勾股定理指出",
+    "学习编程的第一步是",
+    "中国的首都是北京，那里",
+    "春天来了，",
+    "科学家们发现，",
+    "小明走进教室，",
+    "山重水复疑无路，",
+    "Python 中读取文件最常用的方法是",
+    "如果把一杯热水放在桌子上，",
+    "《红楼梦》是中国古典",
+    "地球绕着太阳",
+    "这个故事告诉我们",
+    "记者今天从有关部门获悉，",
+]
+
 
 @torch.no_grad()
 def generate_text(model, tokenizer, prompt, device, max_new_tokens=64,
@@ -947,6 +1014,71 @@ def infer(ckpt_path="ckpt.pt", prompt="你好", max_new_tokens=64,
     tokenizer = _load_tokenizer()
     return generate_text(model, tokenizer, prompt, device,
                          max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k)
+
+
+def _load_prompts_file(path):
+    """读待续写语句文件：.json 数组（字符串或 {"prompt": ...}），或每行一条的文本文件。"""
+    with open(path, encoding="utf-8") as f:
+        if path.lower().endswith(".json"):
+            data = json.load(f)
+            prompts = []
+            for item in data:
+                if isinstance(item, str):
+                    prompts.append(item)
+                elif isinstance(item, dict):
+                    val = item.get("prompt", item.get("text", ""))
+                    if val:
+                        prompts.append(str(val))
+            return prompts
+        return [line.strip() for line in f if line.strip() and not line.lstrip().startswith("#")]
+
+
+def test_continuation(ckpt_path="ckpt.pt", prompts=None, max_new_tokens=64,
+                      temperature=0.0, top_k=50, out_path=None, device_arg=None, seed=1337):
+    """加载 checkpoint，对多条待续写语句逐条续写并打印效果，返回结果列表。"""
+    torch.manual_seed(seed)
+    if torch_npu is not None and torch.npu.is_available():
+        torch.npu.manual_seed_all(seed)
+    device = pick_device(device_arg)
+    if os.path.isdir(ckpt_path):
+        raise SystemExit("cont 读单文件 ckpt；FSDP 的 DCP 目录请先运行 "
+                         "`python adelie2.py merge --ckpt <目录> --out ckpt_merged.pt`")
+    if not os.path.exists(ckpt_path):
+        raise SystemExit(f"找不到 checkpoint: {ckpt_path}")
+    config = AdelieConfig()
+    model = Adelie(config)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    model.load_state_dict(state)
+    model.to(device).eval()
+    tokenizer = _load_tokenizer()
+
+    prompts = list(prompts) if prompts else list(CONTINUATION_PROMPTS)
+    results = model.continue_prompts(prompts, tokenizer, max_new_tokens=max_new_tokens,
+                                     temperature=temperature, top_k=top_k)
+    print(f"续写测试 {len(results)} 条 | ckpt={ckpt_path} | device={device} | "
+          f"temperature={temperature} | max_new_tokens={max_new_tokens}", flush=True)
+    out_f = None
+    try:
+        if out_path:
+            out_dir = os.path.dirname(os.path.abspath(out_path))
+            os.makedirs(out_dir, exist_ok=True)
+            out_f = open(out_path, "w", encoding="utf-8")
+        for i, r in enumerate(results, 1):
+            shown = r["continuation"].replace("\n", "\n      ")
+            if not shown:
+                shown = "(空)"
+            print(f"[{i:02d}/{len(results)}] {r['prompt']}\n"
+                  f"      -> {shown}  ({r['gen_tokens']} tok, {r['elapsed_s']}s)", flush=True)
+            if out_f is not None:
+                out_f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                out_f.flush()
+    finally:
+        if out_f is not None:
+            out_f.close()
+    if out_path:
+        print(f"结果已保存到 {out_path}")
+    return results
 
 
 # ===== SFT（指令微调）区（保持 1 代的用法）=====
@@ -1139,6 +1271,21 @@ def main():
     p_gen.add_argument("--device", default=None,
                        help="指定设备，如 npu / npu:0 / cuda:0 / mps / cpu；不写则自动检查")
 
+    p_cont = sub.add_parser("cont", help="测试续写效果（多条待续写语句，默认贪心解码）")
+    p_cont.add_argument("prompts", nargs="*", help="待续写语句（可写多个，不写则用内置 16 条测试语句）")
+    p_cont.add_argument("--ckpt", default="ckpt.pt")
+    p_cont.add_argument("--prompt", action="append", default=[], help="待续写语句（可重复，便于放在选项后）")
+    p_cont.add_argument("--prompts-file", default=None,
+                        help="待续写语句文件：每行一条的 txt，或 JSON 字符串数组")
+    p_cont.add_argument("--max-new-tokens", type=int, default=64)
+    p_cont.add_argument("--temperature", type=float, default=0.0,
+                        help="0 或负数=贪心解码（默认，可复现）；>0 采样")
+    p_cont.add_argument("--top-k", type=int, default=50)
+    p_cont.add_argument("--seed", type=int, default=1337)
+    p_cont.add_argument("--out", default=None, help="可选：把每条续写结果保存为 JSONL")
+    p_cont.add_argument("--device", default=None,
+                        help="指定设备，如 npu / npu:0 / cuda:0 / mps / cpu；不写则自动检查")
+
     p_sft = sub.add_parser("sft", help="指令微调（从预训练 ckpt 继续训练）")
     p_sft.add_argument("--ckpt", default="ckpt.pt", help="预训练 checkpoint")
     p_sft.add_argument("--data", default="data/sft.jsonl", help="JSONL，每行 {\"messages\": [...]}")
@@ -1176,6 +1323,14 @@ def main():
                  args.swanlab, args.swanlab_project, args.swanlab_name)
     elif args.mode == "merge":
         merge_dcp(args.ckpt, args.out)
+    elif args.mode == "cont":
+        prompts = list(args.prompts) + list(args.prompt)
+        if args.prompts_file:
+            prompts += _load_prompts_file(args.prompts_file)
+        test_continuation(ckpt_path=args.ckpt, prompts=prompts or None,
+                          max_new_tokens=args.max_new_tokens, temperature=args.temperature,
+                          top_k=args.top_k, out_path=args.out, device_arg=args.device,
+                          seed=args.seed)
     elif args.mode == "chat":
         print(chat(args.ckpt, args.prompt, args.max_new_tokens, args.temperature, args.top_k, args.device))
     else:
