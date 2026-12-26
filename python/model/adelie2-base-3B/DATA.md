@@ -7,6 +7,10 @@
 - `download_data.py`：从 ModelScope 下载（断点续传、按大小跳过已完成文件、支持预设）
 - `tokenize_data.py`：流式分词并按权重混合，输出 `adelie2.py` 的 `dataloader_lite` 直接读取的 `.npy` 分片
 
+> **不训练分词器**：全程直接用现成的 `Qwen/Qwen3-0.6B-Base` tokenizer（词表 151665，模型 `vocab_size=151936` 留有空位；
+> `<eot>` 分隔符只是借用空位 id 151665，和 1 代 `SkyPile.py` 一样，不新增/修改词表，也没有任何分词器训练步骤）。
+> 如果机器上已有本地分词器，可设 `ADELIE_TOKENIZER=/path/to/Qwen3-0.6B-Base`（或 `--tokenizer /path/to/tokenizer.json`）离线使用。
+
 下文命令默认在 `python/model/adelie2-base-3B/` 目录、数据放在 `/workspace/adelie/data`（按你的机器路径改 `--out-dir` / `--source` 即可）。
 
 ## 1. 下载

@@ -967,7 +967,8 @@ def train_main(resume_path="ckpt.pt", device_arg=None, use_swanlab=False,
 
 # ===== 推理区 =====
 
-TOKENIZER_NAME = "Qwen/Qwen3-0.6B-Base"
+# 直接用现成的 Qwen3 tokenizer，不训练/不改词表；可用环境变量 ADELIE_TOKENIZER 指向本地目录或 tokenizer.json
+TOKENIZER_NAME = os.environ.get("ADELIE_TOKENIZER", "Qwen/Qwen3-0.6B-Base")
 
 # `cont` 子命令默认的待续写语句（不传 --prompt / --prompts-file 时用）
 CONTINUATION_PROMPTS = [
@@ -1090,8 +1091,14 @@ IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
 
 
-def _load_tokenizer():
-    tk = Tokenizer.from_pretrained(TOKENIZER_NAME)
+def _load_tokenizer(name=None):
+    name = name or TOKENIZER_NAME
+    if os.path.isfile(name):
+        tk = Tokenizer.from_file(name)
+    elif os.path.isdir(name) and os.path.isfile(os.path.join(name, "tokenizer.json")):
+        tk = Tokenizer.from_file(os.path.join(name, "tokenizer.json"))
+    else:
+        tk = Tokenizer.from_pretrained(name)
     # tokenizers 1.0.0：compile() 返回一个新的 CompiledTokenizer；旧版（0.2x）没有 compile
     if hasattr(tk, "compile"):
         tk = tk.compile()

@@ -48,7 +48,13 @@ def parse_count(s):
 
 
 def load_tokenizer(name):
-    tk = Tokenizer.from_pretrained(name)
+    """直接用现成的 Qwen3 tokenizer（不训练/不改词表）；支持 HF 名称、本地目录或 tokenizer.json。"""
+    if os.path.isfile(name):
+        tk = Tokenizer.from_file(name)
+    elif os.path.isdir(name) and os.path.isfile(os.path.join(name, "tokenizer.json")):
+        tk = Tokenizer.from_file(os.path.join(name, "tokenizer.json"))
+    else:
+        tk = Tokenizer.from_pretrained(name)
     # tokenizers 1.0.0：compile() 返回 CompiledTokenizer；旧版（0.2x）没有 compile
     if hasattr(tk, "compile"):
         tk = tk.compile()
@@ -385,7 +391,8 @@ def main():
                         help="输入文件/目录（可多次，权重 1）；不写 --source 时使用")
     parser.add_argument("--out-dir", default="data", help="输出目录（默认 data）")
     parser.add_argument("--prefix", default="data", help="输出文件前缀（默认 data -> data_train_*.npy / data_val_*.npy）")
-    parser.add_argument("--tokenizer", default="Qwen/Qwen3-0.6B-Base")
+    parser.add_argument("--tokenizer", default=os.environ.get("ADELIE_TOKENIZER", "Qwen/Qwen3-0.6B-Base"),
+                        help="现成的 Qwen3 tokenizer：HF 名称、本地目录或 tokenizer.json 路径；不训练分词器")
     parser.add_argument("--vocab-size", type=int, default=151936, help="模型词表大小，token id 必须小于它")
     parser.add_argument("--tokens-per-shard", type=parse_count, default=100_000_000,
                         help="每个训练分片 token 数（默认 1e8）")
