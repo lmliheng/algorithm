@@ -101,6 +101,85 @@ python tokenize_data.py --input data/raw/AI-ModelScope__gsm8k \
 
 磁盘估算：60B int32 分片约 **240GB**，加上原始下载约 227GB，合计需要约 **470GB+** 可用空间；空间紧就先少下通用文件、分批跑。
 
+### 分批下载 + 训练（约 300GB 磁盘，60B 拆成 2×30B）
+
+训练支持分段换数据：`--stop-step` 跑到某步停下（不改 LR 余弦终点，`config.max_steps` 仍是 60B 的 57220），`--data-start-step` 表示当前这批数据从哪个全局 step 开始（第二段填上一段的结束 step，续训只跳过本段已经读过的微批）。两段之间删掉上一段原始数据和分片，用同一个 checkpoint 目录继续。
+
+每段 30B 的原始文件（按 60B 配方的一半，文件数取整，够用即可；每段约 96GB 原始 + 120GB 分片）：
+
+```bash
+# ===== 第 1 段：step 0 → 28610，约 30B tokens =====
+mkdir -p raw_stage1 data_stage1
+python download_data.py --preset skypile_zh        --out-dir raw_stage1 --max-files 63
+python download_data.py --preset nemotron_math     --out-dir raw_stage1 --max-files 5
+python download_data.py --preset openmath_reasoning --out-dir raw_stage1 --max-files 10
+python download_data.py --preset nemotron_code     --out-dir raw_stage1 --max-files 6
+python download_data.py --preset opencode_reasoning --out-dir raw_stage1 --max-files 10
+for p in openorca alpaca_gpt4_zh codealpaca metamathqa gsm8k; do
+  python download_data.py --preset $p --out-dir raw_stage1
+done
+
+python tokenize_data.py \
+  --source general=40:raw_stage1/modelscope__SkyPile-150B \
+  --source math=6:raw_stage1/nv-community__Nemotron-CC-Math-v1 \
+  --source openmath=2:raw_stage1/AI-ModelScope__OpenMathReasoning \
+  --source code=7:raw_stage1/jordangong__Nemotron-Pretraining-Code-v1 \
+  --source reasoning=3:raw_stage1/AI-ModelScope__OpenCodeReasoning \
+  --source openorca=0.45:raw_stage1/AI-ModelScope__OpenOrca \
+  --source metamath=0.1:raw_stage1/AI-ModelScope__MetaMathQA \
+  --source alpaca_zh=0.05:raw_stage1/AI-ModelScope__alpaca-gpt4-data-zh \
+  --source codealpaca=0.03:raw_stage1/AI-ModelScope__CodeAlpaca-20k \
+  --source gsm8k=0.02:raw_stage1/AI-ModelScope__gsm8k \
+  --out-dir data_stage1 --tokens-per-shard 100000000 --val-shards 1 --val-tokens 1000000 \
+  --max-tokens 30000000000
+# 分词完成后删掉本段原始数据，只留分片训练
+rm -rf raw_stage1
+
+torchrun --standalone --nproc_per_node=2 adelie2.py train \
+  --device npu --data-dir data_stage1 --resume ckpt_60b --fsdp-shard 2 \
+  --save-every 5000 --stop-step 28610 --data-start-step 0
+```
+
+```bash
+# ===== 第 2 段：step 28610 → 57220，约 30B tokens =====
+# 训练完第 1 段后删掉第 1 段分片（保留 ckpt_60b）
+rm -rf data_stage1
+mkdir -p raw_stage2 data_stage2
+python download_data.py --preset skypile_zh        --out-dir raw_stage2 --offset 63 --max-files 62
+python download_data.py --preset nemotron_math     --out-dir raw_stage2 --offset 5  --max-files 5
+python download_data.py --preset openmath_reasoning --out-dir raw_stage2 --offset 10 --max-files 10
+python download_data.py --preset nemotron_code     --out-dir raw_stage2 --offset 6  --max-files 6
+python download_data.py --preset opencode_reasoning --out-dir raw_stage2 --offset 10 --max-files 10
+for p in openorca alpaca_gpt4_zh codealpaca metamathqa gsm8k; do
+  python download_data.py --preset $p --out-dir raw_stage2
+done
+
+python tokenize_data.py \
+  --source general=40:raw_stage2/modelscope__SkyPile-150B \
+  --source math=6:raw_stage2/nv-community__Nemotron-CC-Math-v1 \
+  --source openmath=2:raw_stage2/AI-ModelScope__OpenMathReasoning \
+  --source code=7:raw_stage2/jordangong__Nemotron-Pretraining-Code-v1 \
+  --source reasoning=3:raw_stage2/AI-ModelScope__OpenCodeReasoning \
+  --source openorca=0.45:raw_stage2/AI-ModelScope__OpenOrca \
+  --source metamath=0.1:raw_stage2/AI-ModelScope__MetaMathQA \
+  --source alpaca_zh=0.05:raw_stage2/AI-ModelScope__alpaca-gpt4-data-zh \
+  --source codealpaca=0.03:raw_stage2/AI-ModelScope__CodeAlpaca-20k \
+  --source gsm8k=0.02:raw_stage2/AI-ModelScope__gsm8k \
+  --out-dir data_stage2 --tokens-per-shard 100000000 --val-shards 1 --val-tokens 1000000 \
+  --max-tokens 30000000000
+rm -rf raw_stage2
+
+torchrun --standalone --nproc_per_node=2 adelie2.py train \
+  --device npu --data-dir data_stage2 --resume ckpt_60b --fsdp-shard 2 \
+  --save-every 5000 --data-start-step 28610 --stop-step 57220
+```
+
+说明：
+- 第 1 段结束保存在 step 28609，续训从 28610 开始；第 2 段把数据换到 `data_stage2`，`--data-start-step 28610` 让数据加载器从新分片的第 0 批开始读，而不是按全局已读 30B tokens 去跳过。
+- 两段都中途挂了在同一段内 `--resume ckpt_60b` 重跑即可（`--data-start-step` 不变，会只跳过本段已读微批）；不要在第 1 段没跑完时用第 2 段数据。
+- 磁盘峰值：第 2 段分词时 = ckpt 约 34GB + 原始约 96GB + 新分片 120GB ≈ 250GB，300GB 盘可放下；分词完成删 `raw_stage2` 后训练阶段只占约 154GB。
+- 若想更稳（留更多余量），可按同样方法拆成 3×20B 或 4×15B，把 `--stop-step`/`--data-start-step` 换成 19073/38146 或 14305/28610/42915，并相应把每个数据源的 `--max-files/--offset` 按比例缩小。
+
 ## 3. 开始训练
 
 先跑通一个很短的冒烟（只下 1 个 SkyPile 文件约 1.2GB，分词后 2 卡 NPU 跑 20 步，确认 FSDP/显存/吞吐正常）：

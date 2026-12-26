@@ -881,8 +881,17 @@ def estimate_loss(model, val_loader, device, dist_enabled, world_size, eval_iter
 
 def fit(model, config, device, dist_enabled, rank, world_size, master_process,
         resume_path="ckpt.pt", swanlab_mod=None, use_fsdp=False,
-        save_every=1000, eval_every=100, eval_iters=10, log_every=10, data_root="data"):
+        save_every=1000, eval_every=100, eval_iters=10, log_every=10, data_root="data",
+        data_start_step=0, stop_step=None):
     save_path = os.environ.get("SAVE_CKPT", resume_path)
+    if stop_step is None:
+        stop_step = config.max_steps
+    stop_step = int(stop_step)
+    data_start_step = int(data_start_step)
+    if stop_step > config.max_steps:
+        raise SystemExit(f"stop_step={stop_step} 不能大于 max_steps={config.max_steps}（max_steps 决定 LR 余弦终点）")
+    if stop_step <= data_start_step and stop_step > 0:
+        raise SystemExit("stop_step 必须大于 data_start_step")
 
     assert config.total_batch_size % (config.B * config.T * world_size) == 0, \
         "total_batch_size 必须能被 B * T * 进程数 整除"
@@ -890,6 +899,8 @@ def fit(model, config, device, dist_enabled, rank, world_size, master_process,
     if master_process:
         print("开始训练：", config)
         print(f"总批次 tokens/step={config.total_batch_size}，梯度累计步数={grad_accum_steps}")
+        if data_start_step or stop_step != config.max_steps:
+            print(f"分段数据：当前数据从 step {data_start_step} 开始，本次训练到 step {stop_step} 结束")
 
     train_loader = dataloader_lite(config.B, config.T, process_rank=rank,
                                    num_processes=world_size, split="train",
@@ -904,15 +915,20 @@ def fit(model, config, device, dist_enabled, rank, world_size, master_process,
     start_step, tokens_seen = load_checkpoint(resume_path, model, optim, use_fsdp, master_process)
     if start_step == 0 and master_process:
         print(f"没找到可续训的 checkpoint（{resume_path}），从头训练")
-    if tokens_seen > 0:
-        # 每个 rank 每步读 grad_accum_steps 个微批；单进程/FSDP 都用同一个 tokens_seen 跳过
-        skip_batches = tokens_seen // (config.B * config.T * world_size)
+    if start_step > 0:
+        if start_step < data_start_step:
+            raise SystemExit(f"checkpoint 的 start_step={start_step} 小于 data_start_step={data_start_step}，"
+                             "这个 checkpoint 还没走到当前这批数据的起始 step，请检查 --resume/--data-start-step")
+        # 只跳过当前这批数据已经消费的微批；换数据分段训练时每段从 data_start_step 重新对齐
+        skip_batches = (start_step - data_start_step) * grad_accum_steps
         train_loader.skip_batches(skip_batches)
+        if master_process and skip_batches:
+            print(f"当前数据分段：跳过 {skip_batches:,} 个微批（step {data_start_step} → {start_step}）")
 
     model.train()
     last_step = start_step - 1
     last_loss = 0.0
-    for i in range(start_step, config.max_steps):
+    for i in range(start_step, stop_step):
         s = time.time()
         optim.zero_grad(set_to_none=True)
         if device.startswith("npu") and hasattr(torch.npu, "empty_cache"):
@@ -957,7 +973,7 @@ def fit(model, config, device, dist_enabled, rank, world_size, master_process,
                 if swanlab_mod is not None:
                     swanlab_mod.log({"val_loss": val_loss, "val_ppl": math.exp(min(val_loss, 50))}, step=i)
 
-        if master_process and (i % log_every == 0 or i == config.max_steps - 1):
+        if master_process and (i % log_every == 0 or i == stop_step - 1):
             tokens_per_s = config.total_batch_size / max(e - s, 1e-9)
             print(f"{i:>6d} | lr {lr:.2e} | ce {ce_sum:.4f} | loss {loss_total:.4f} | "
                   f"aux {aux_sum:.4f} | z {z_sum:.4f} | load {load_sum:.2f} | drop {drop_sum*100:.3f}% | "
@@ -976,8 +992,8 @@ def fit(model, config, device, dist_enabled, rank, world_size, master_process,
             if master_process:
                 print(f"已保存 checkpoint: {save_path} (step {i})")
 
-    # 训练结束保存（resume 后已到 max_steps 时不再重复覆盖）
-    if last_step >= 0:
+    # 训练结束保存（resume 后已到 stop_step 时不再重复覆盖）
+    if last_step >= start_step:
         save_checkpoint(save_path, model, optim, last_step, tokens_seen, last_loss,
                         use_fsdp, master_process)
         if master_process:
@@ -1005,7 +1021,8 @@ def merge_dcp(ckpt_path="ckpt.pt", out_path="ckpt_merged.pt"):
 
 def train_main(resume_path="ckpt.pt", device_arg=None, use_swanlab=False,
                swanlab_project="unnamed", swanlab_name=None, fsdp_shard=2,
-               save_every=1000, data_root="data", max_steps=None, total_batch_size=None):
+               save_every=1000, data_root="data", max_steps=None, total_batch_size=None,
+               data_start_step=0, stop_step=None):
     device, dist_enabled, rank, local_rank, world_size, master_process = setup_distributed(device_arg)
     torch.manual_seed(1337)
     config = AdelieConfig()
@@ -1042,7 +1059,8 @@ def train_main(resume_path="ckpt.pt", device_arg=None, use_swanlab=False,
     try:
         fit(model, config, device, dist_enabled, rank, world_size, master_process,
             resume_path, swanlab_mod=swanlab_mod, use_fsdp=use_fsdp,
-            save_every=save_every, data_root=data_root)
+            save_every=save_every, data_root=data_root,
+            data_start_step=data_start_step, stop_step=stop_step)
     finally:
         if swanlab_mod is not None:
             swanlab_mod.finish()
@@ -1353,6 +1371,10 @@ def main():
     p_train.add_argument("--total-batch-size", type=int, default=None,
                          help="覆盖配置里的 total_batch_size（冒烟/调试用；默认 1M tokens/step，必须能被 B*T*卡数整除）")
     p_train.add_argument("--data-dir", default="data", help="数据分片目录（train/val .npy）")
+    p_train.add_argument("--data-start-step", type=int, default=0,
+                         help="当前这批数据对应的起始全局 step（分批换数据时用：第一段 0，第二段填上一段的结束 step）")
+    p_train.add_argument("--stop-step", type=int, default=None,
+                         help="本次训练跑到第几步停下（默认跑满 config.max_steps；分批训练时用，不改变 LR 余弦终点）")
     p_train.add_argument("--swanlab", action="store_true",
                          help="用 SwanLab 云端记录训练指标（需先 pip install swanlab && swanlab login）")
     p_train.add_argument("--swanlab-project", default=os.environ.get("SWANLAB_PROJECT", "unknown"))
@@ -1413,7 +1435,8 @@ def main():
     if args.mode == "train":
         train_main(args.resume, args.device, args.swanlab, args.swanlab_project, args.swanlab_name,
                    fsdp_shard=args.fsdp_shard, save_every=args.save_every, data_root=args.data_dir,
-                   max_steps=args.max_steps, total_batch_size=args.total_batch_size)
+                   max_steps=args.max_steps, total_batch_size=args.total_batch_size,
+                   data_start_step=args.data_start_step, stop_step=args.stop_step)
     elif args.mode == "sft":
         sft_main(args.ckpt, args.data, args.out,
                  args.epochs, args.lr, args.batch_size, args.device,
