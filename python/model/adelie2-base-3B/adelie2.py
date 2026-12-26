@@ -971,7 +971,7 @@ def fit(model, config, device, dist_enabled, rank, world_size, master_process,
             if master_process:
                 print(f"step {i:>6d} | val_loss: {val_loss:.4f} | ppl: {math.exp(min(val_loss, 50)):.2f}")
                 if swanlab_mod is not None:
-                    swanlab_mod.log({"val_loss": val_loss, "val_ppl": math.exp(min(val_loss, 50))}, step=i)
+                    swanlab_mod.log({"train/val_loss": val_loss, "train/val_ppl": math.exp(min(val_loss, 50))}, step=i)
 
         if master_process and (i % log_every == 0 or i == stop_step - 1):
             tokens_per_s = config.total_batch_size / max(e - s, 1e-9)
@@ -981,13 +981,13 @@ def fit(model, config, device, dist_enabled, rank, world_size, master_process,
                   f"{tokens_seen/1e9:.3f}B tok")
             if swanlab_mod is not None:
                 swanlab_mod.log({
-                    "ce_loss": ce_sum, "loss": loss_total, "aux_loss": aux_sum, "z_loss": z_sum,
-                    "load_ratio": load_sum, "drop_rate": drop_sum, "lr": lr,
-                    "grad_norm": float(norm), "tokens_per_s": tokens_per_s,
-                    "step_time_ms": (e - s) * 1000, "tokens": tokens_seen,
+                    "train/ce_loss": ce_sum, "train/loss": loss_total, "train/aux_loss": aux_sum, "train/z_loss": z_sum,
+                    "train/load_ratio": load_sum, "train/drop_rate": drop_sum, "train/lr": lr,
+                    "train/grad_norm": float(norm), "train/tokens_per_s": tokens_per_s,
+                    "train/step_time_ms": (e - s) * 1000, "train/tokens": tokens_seen,
                 }, step=i)
 
-        if save_every > 0 and i % save_every == 0:
+        if save_every > 0 and i > 0 and i % save_every == 0:
             save_checkpoint(save_path, model, optim, i, tokens_seen, loss_total, use_fsdp, master_process)
             if master_process:
                 print(f"已保存 checkpoint: {save_path} (step {i})")
@@ -1022,7 +1022,7 @@ def merge_dcp(ckpt_path="ckpt.pt", out_path="ckpt_merged.pt"):
 def train_main(resume_path="ckpt.pt", device_arg=None, use_swanlab=False,
                swanlab_project="unnamed", swanlab_name=None, fsdp_shard=2,
                save_every=1000, data_root="data", max_steps=None, total_batch_size=None,
-               data_start_step=0, stop_step=None):
+               data_start_step=0, stop_step=None, log_every=10):
     device, dist_enabled, rank, local_rank, world_size, master_process = setup_distributed(device_arg)
     torch.manual_seed(1337)
     config = AdelieConfig()
@@ -1059,7 +1059,7 @@ def train_main(resume_path="ckpt.pt", device_arg=None, use_swanlab=False,
     try:
         fit(model, config, device, dist_enabled, rank, world_size, master_process,
             resume_path, swanlab_mod=swanlab_mod, use_fsdp=use_fsdp,
-            save_every=save_every, data_root=data_root,
+            save_every=save_every, data_root=data_root, log_every=log_every,
             data_start_step=data_start_step, stop_step=stop_step)
     finally:
         if swanlab_mod is not None:
@@ -1278,8 +1278,8 @@ def sft_fit(model, config, tokenizer, data_path, device, ddp=False, rank=0, worl
                 print(f"sft step {step} epoch {epoch} | loss: {loss.item():.4f} | norm: {norm:.4f} | "
                       f"time: {(time.time()-t0)*1000:.0f}ms")
             if master_process and swanlab_mod is not None:
-                swanlab_mod.log({"loss": loss.item(), "lr": lr, "grad_norm": float(norm),
-                                 "step_time_ms": (time.time() - t0) * 1000, "epoch": epoch}, step=step)
+                swanlab_mod.log({"sft/loss": loss.item(), "sft/lr": lr, "sft/grad_norm": float(norm),
+                                 "sft/step_time_ms": (time.time() - t0) * 1000, "sft/epoch": epoch}, step=step)
         if master_process:
             torch.save({"model": raw_model.state_dict()}, save_path)
             print(f"SFT 第 {epoch + 1} 轮完成，已保存 {save_path}")
@@ -1375,6 +1375,8 @@ def main():
                          help="当前这批数据对应的起始全局 step（分批换数据时用：第一段 0，第二段填上一段的结束 step）")
     p_train.add_argument("--stop-step", type=int, default=None,
                          help="本次训练跑到第几步停下（默认跑满 config.max_steps；分批训练时用，不改变 LR 余弦终点）")
+    p_train.add_argument("--log-every", type=int, default=10,
+                         help="每多少步打印一行训练日志（默认 10；想每步都看进度填 1）")
     p_train.add_argument("--swanlab", action="store_true",
                          help="用 SwanLab 云端记录训练指标（需先 pip install swanlab && swanlab login）")
     p_train.add_argument("--swanlab-project", default=os.environ.get("SWANLAB_PROJECT", "unknown"))
@@ -1436,7 +1438,8 @@ def main():
         train_main(args.resume, args.device, args.swanlab, args.swanlab_project, args.swanlab_name,
                    fsdp_shard=args.fsdp_shard, save_every=args.save_every, data_root=args.data_dir,
                    max_steps=args.max_steps, total_batch_size=args.total_batch_size,
-                   data_start_step=args.data_start_step, stop_step=args.stop_step)
+                   data_start_step=args.data_start_step, stop_step=args.stop_step,
+                   log_every=args.log_every)
     elif args.mode == "sft":
         sft_main(args.ckpt, args.data, args.out,
                  args.epochs, args.lr, args.batch_size, args.device,
