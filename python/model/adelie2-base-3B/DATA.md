@@ -137,7 +137,8 @@ rm -rf raw_stage1
 
 torchrun --standalone --nproc_per_node=2 adelie2.py train \
   --device npu --data-dir data_stage1 --resume ckpt_60b --fsdp-shard 2 \
-  --save-every 5000 --stop-step 28610 --data-start-step 0
+  --save-every 5000 --stop-step 28610 --data-start-step 0 \
+  --swanlab --swanlab-project Adelie2 --swanlab-name 60B-stage1
 ```
 
 ```bash
@@ -171,7 +172,8 @@ rm -rf raw_stage2
 
 torchrun --standalone --nproc_per_node=2 adelie2.py train \
   --device npu --data-dir data_stage2 --resume ckpt_60b --fsdp-shard 2 \
-  --save-every 5000 --data-start-step 28610 --stop-step 57220
+  --save-every 5000 --data-start-step 28610 --stop-step 57220 \
+  --swanlab --swanlab-project Adelie2 --swanlab-name 60B-stage2
 ```
 
 说明：
