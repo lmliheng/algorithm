@@ -928,10 +928,14 @@ def merge_dcp(ckpt_path="ckpt.pt", out_path="ckpt_merged.pt"):
 
 def train_main(resume_path="ckpt.pt", device_arg=None, use_swanlab=False,
                swanlab_project="unnamed", swanlab_name=None, fsdp_shard=2,
-               save_every=1000, data_root="data"):
+               save_every=1000, data_root="data", max_steps=None):
     device, dist_enabled, rank, local_rank, world_size, master_process = setup_distributed(device_arg)
     torch.manual_seed(1337)
     config = AdelieConfig()
+    if max_steps is not None:
+        config.max_steps = int(max_steps)
+        if master_process:
+            print(f"覆盖 max_steps={config.max_steps}（冒烟/短跑测试；正式 60B 训练不传 --max-steps）")
     model = Adelie(config)
     total, active = count_parameters(model)
     if master_process:
@@ -1263,6 +1267,8 @@ def main():
     p_train.add_argument("--fsdp-shard", type=int, default=2,
                          help="FSDP 分片组卡数（默认 2；8 卡即 4 份数据副本，每份 2 卡分片）")
     p_train.add_argument("--save-every", type=int, default=1000, help="每多少步保存一次 checkpoint")
+    p_train.add_argument("--max-steps", type=int, default=None,
+                         help="覆盖配置里的 max_steps（冒烟用；默认 57220 ≈ 60B tokens，同时决定 LR 余弦终点）")
     p_train.add_argument("--data-dir", default="data", help="数据分片目录（train/val .npy）")
     p_train.add_argument("--swanlab", action="store_true",
                          help="用 SwanLab 云端记录训练指标（需先 pip install swanlab && swanlab login）")
@@ -1323,7 +1329,8 @@ def main():
     args = parser.parse_args()
     if args.mode == "train":
         train_main(args.resume, args.device, args.swanlab, args.swanlab_project, args.swanlab_name,
-                   fsdp_shard=args.fsdp_shard, save_every=args.save_every, data_root=args.data_dir)
+                   fsdp_shard=args.fsdp_shard, save_every=args.save_every, data_root=args.data_dir,
+                   max_steps=args.max_steps)
     elif args.mode == "sft":
         sft_main(args.ckpt, args.data, args.out,
                  args.epochs, args.lr, args.batch_size, args.device,

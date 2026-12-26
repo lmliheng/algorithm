@@ -103,7 +103,18 @@ python tokenize_data.py --input data/raw/AI-ModelScope__gsm8k \
 
 ## 3. 开始训练
 
-分片放在 `data/` 后（`dataloader_lite` 会找文件名含 `train` / `val` 的 `.npy`）：
+先跑通一个很短的冒烟（只下 1 个 SkyPile 文件约 1.2GB，分词后 2 卡 NPU 跑 20 步，确认 FSDP/显存/吞吐正常）：
+
+```bash
+python download_data.py --preset skypile_zh --out-dir data_smoke/raw --max-files 1
+python tokenize_data.py --input data_smoke/raw/modelscope__SkyPile-150B \
+  --out-dir data_smoke/data --tokens-per-shard 100000000 --val-tokens 1000000
+torchrun --standalone --nproc_per_node=2 adelie2.py train \
+  --device npu --data-dir data_smoke/data --resume ckpt_smoke.pt --fsdp-shard 2 \
+  --save-every 20 --max-steps 20
+```
+
+冒烟没问题后，正式 60B 训练去掉 `--max-steps`（或用 8 卡）：
 
 ```bash
 # 8 卡 NPU（4 份数据副本，每 2 卡 FSDP 分片）
