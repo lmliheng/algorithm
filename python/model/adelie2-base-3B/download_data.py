@@ -22,6 +22,7 @@
 再交给 tokenize_data.py 做分词和按比例混合，见 DATA.md。
 """
 import argparse
+import errno
 import fnmatch
 import json
 import os
@@ -260,10 +261,28 @@ def _download_one(dataset, entry, local_path, revision="master", retries=3):
             return "ok", size
         except Exception as e:
             print(f"  第 {attempt}/{retries} 次下载失败 {dataset}/{path}: {e}", file=sys.stderr, flush=True)
+            if isinstance(e, OSError) and getattr(e, "errno", None) == errno.ENOSPC:
+                raise SystemExit(
+                    f"磁盘空间不足：{local_path} 写到一半失败（未完成的文件留在 {part_path}）。\n"
+                    f"请用 --out-dir 换到更大的磁盘，或清理空间后重跑同一命令（会从 .part 续传）。")
             if attempt == retries:
                 raise
             time.sleep(2 * attempt)
     raise RuntimeError("unreachable")
+
+
+def _free_bytes(path):
+    """返回保存 path 的文件系统剩余字节数（向上找已存在的目录）。"""
+    p = os.path.abspath(path)
+    while not os.path.exists(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    try:
+        return shutil.disk_usage(p).free
+    except OSError:
+        return None
 
 
 def main():
@@ -281,6 +300,8 @@ def main():
     parser.add_argument("--max-files", type=int, default=0, help="最多下载多少文件（0 不限），用于控制 60B 配比")
     parser.add_argument("--max-bytes", type=float, default=0, help="最多下载多少字节（0 不限；支持 1e9 / 180e9 写法）")
     parser.add_argument("--dry-run", action="store_true", help="只列出匹配文件和总大小，不下载")
+    parser.add_argument("--ignore-disk-check", action="store_true",
+                        help="跳过下载前的磁盘剩余空间检查")
     parser.add_argument("--list-presets", action="store_true", help="列出所有内置预设并退出")
     args = parser.parse_args()
 
@@ -338,6 +359,24 @@ def main():
         print(f"  [{mark}] {dataset}/{f['Path']}  ({int(f.get('Size') or 0)/1e6:.1f} MB)")
     if args.dry_run:
         return
+    # 下载前检查剩余空间，避免下到一半才发现磁盘满
+    if not args.ignore_disk_check:
+        need = 0
+        for dataset, f in selected:
+            local_path = os.path.join(out_root, dataset.replace("/", "__"), f["Path"])
+            expected = int(f.get("Size") or 0)
+            if os.path.exists(local_path) and (expected <= 0 or os.path.getsize(local_path) == expected):
+                continue
+            need += expected
+        free = _free_bytes(out_root)
+        if free is not None:
+            print(f"目标磁盘剩余约 {free/1e9:.2f} GB，本次还需下载约 {need/1e9:.2f} GB")
+            if free < need:
+                raise SystemExit(
+                    f"磁盘空间不足：{out_root} 所在文件系统只剩 {free/1e9:.2f} GB，"
+                    f"本次要下 {need/1e9:.2f} GB。\n"
+                    f"请换 --out-dir 到更大的磁盘，或用 --max-files / --max-bytes 减小本次下载量"
+                    f"（确认没问题可加 --ignore-disk-check 跳过检查）。")
 
     done_bytes, done_files, skipped = 0, 0, 0
     t0 = time.time()
