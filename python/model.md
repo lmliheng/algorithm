@@ -5,13 +5,10 @@ python demo_pt.py > output.log 覆盖写
 python demo_pt.py >> output.log 追加写
 python demo_pt.py > output.log 2>&1 输出和错误都加
 
-1. 模型类型: 因果语言模型，分类模型，世界模型(JEPA)
-1. transformer
-Decoder-only
-
-2.注意力
-Attention(Q, K, V) = softmax(QKᵀ / √d + mask) · V
-上下文读取机制 ：Dense(因果全连接)，window(滑动窗口)，sparse(稀疏注意力)，SSM，GQA，MLA
+#### 学习道路
+1. 语言模型：预训练，指令微调，推理优化，评测
+2. 视觉检测/分割，视觉-语言模型。
+3. 世界模型
 
 
 
