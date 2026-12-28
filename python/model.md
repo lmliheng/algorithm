@@ -1,4 +1,3 @@
-
 激活虚拟环境：source /opt/jupyter/venv/bin/activate
 长任务进程查看：ps aux | grep python
 python demo_pt.py > output.log 覆盖写
@@ -9,8 +8,6 @@ python demo_pt.py > output.log 2>&1 输出和错误都加
 1. 语言模型：预训练，指令微调，推理优化，评测
 2. 视觉检测/分割，视觉-语言模型。
 3. 世界模型
-
-
 
 ## PreTrain
 ### 训练文件
