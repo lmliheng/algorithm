@@ -1,8 +1,7 @@
-"""数值对照：本实现 qwen3.py vs 官方 transformers 的 Qwen3（CPU fp32）。
-
+"""
+数值对照：本实现 qwen3.py vs 官方 transformers 的 Qwen3（CPU fp32）。
 用法：
     python check_vs_transformers.py --model-dir /path/to/Qwen3-0.6B-Base
-
 检查三项：
   1. 同一输入的 logits 最大误差 < tol
   2. 本实现 KV cache 逐步前向 == 整段前向

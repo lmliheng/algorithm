@@ -7,9 +7,7 @@ Qwen3-0.6B-Base 独立实现
   SwiGLU, vocab_size=151936, tie_word_embeddings=True, rms_norm_eps=1e-6,
   rope_theta=1e6, max_position_embeddings=32768。
   Qwen3 特有：q_norm / k_norm 是对 head_dim 的 RMSNorm，作用在 RoPE 之前。
-
-依赖：torch（NPU/CPU 都行）、safetensors（读官方 model.safetensors）、tokenizers（可选，分词用）。
-用法见 README.md。数值等价性用 check_vs_transformers.py 对照 transformers 验证。
+依赖：torch、safetensors、tokenizers。
 """
 import json
 import os
@@ -52,11 +50,15 @@ class Qwen3Config:
 
 def pick_device(requested=None):
     if requested:
+        print(f"device:{requested}")
         return torch.device(requested)
     if torch_npu is not None and hasattr(torch, "npu") and torch.npu.is_available():
+        print(f"device:npu")
         return torch.device("npu:0")
     if torch.cuda.is_available():
+        print(f"device:cuda")
         return torch.device("cuda:0")
+    print(f"device:cpu")
     return torch.device("cpu")
 
 
@@ -306,6 +308,8 @@ def load_tokenizer(ckpt_dir):
 
 
 if __name__ == "__main__":
+    # python qwen3.py --model-dir ./Qwen3-0.6B-Base --prompt "人工智能正在深刻改变" --max-new-tokens 32
+    # python check_vs_transformers.py --model-dir ./Qwen3-0.6B-Base 
     import argparse
     ap = argparse.ArgumentParser(description="Qwen3-0.6B-Base 独立实现：续写测试")
     ap.add_argument("--model-dir", required=True, help="含 config.json / model.safetensors / tokenizer.json 的本地目录")

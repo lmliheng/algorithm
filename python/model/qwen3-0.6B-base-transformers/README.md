@@ -66,3 +66,24 @@ python check_vs_transformers.py --model-dir /path/to/Qwen3-0.6B-Base
 ```
 
 三项全过（logits max_diff < 1e-4、cache-vs-full 一致、贪心 16 token 完全一致）说明实现与官方等价。
+
+## 投影层参数训练
+
+CLIP 冻结、Qwen3 冻结，只训练 VisionProjector（2 层 MLP，约 420 万参数，1024→2048→1024）。这等价于 LLaVA 的第一阶段 projector 对齐。所以：
+
+量级参考（不是精确答案，是参照系）
+设定	数据量	备注
+LLaVA-1.5 / LLaVA-1.0 对齐阶段	558K / 595K 图文对，1 epoch	通用对齐的工业标准做法，2 层 MLP projector
+MiniGPT-4 第一阶段	~5M	因为还训 Q-Former/ViT，吃更多
+LLaVA-1.5-0.5B	558K 对齐 + 665K 指令	最接近你 0.6B 的参考
+你的窄任务（6 类固定问法）	千级～万级（每类几百～几千张）	单看这题，几百张开始有信号，几千张才稳
+现在的 120 张	冒烟测试	只能看 loss 降，别指望泛化
+规律：projector 只有 4M 参数、两个塔冻结，数据量瓶颈在"覆盖多少视觉概念"，不在参数量。数据越多越接近饱和；窄任务（答案是固定模板、问法是 3 种）几千张就可能到平台，通用问答则要按 LLaVA 那套 10^5–10^6 级准备。
+
+测什么指标（按你的代码都能直接算）：
+
+验证 answer-token loss / perplexity：你 Qwen3VL.forward 本来只对 answer 算 CE（prompt 全 -100），直接取 val loss。参考：token 级随机 baseline ≈ ln(151936) ≈ 11.9 nats，起步就该明显低于这个并继续往下走。
+生成准确率：用 generate(temperature=0, max_new_tokens≈10) 生成答案，和 answer 做exact match（或字符级 F1）；6 类的话随机 baseline 是 1/6 ≈ 16.7%。
+混淆矩阵：猫/狗最容易混，看每类召回。
+图像消融检验（最重要）：把 pixel_values 换成随机图/别的类别的图，或者把视觉 embeds 置零 → 准确率应掉到约 16.7% 或 val loss 明显变差。如果换图后准确率不变，说明模型没在"看图"，只是在学模板/先验，对齐是假的。
+可选表征指标：projector 输出和 tok_emb 权重的范数/余弦对比、batch 内图文检索 R@1。
