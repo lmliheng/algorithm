@@ -8,6 +8,8 @@ Qwen3-0.6B-Base 独立实现
   rope_theta=1e6, max_position_embeddings=32768。
   Qwen3 特有：q_norm / k_norm 是对 head_dim 的 RMSNorm，作用在 RoPE 之前。
 依赖：torch、safetensors、tokenizers。
+python qwen3.py --model-dir /path/to/Qwen3-0.6B-Base --device npu:0 \
+  --prompt "人工智能正在深刻改变" --max-new-tokens 32
 """
 import json
 import os
